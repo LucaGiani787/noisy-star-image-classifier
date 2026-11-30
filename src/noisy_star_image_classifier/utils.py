@@ -18,6 +18,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from PIL import Image
+from scipy.fft import dctn
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
 
 PALETTE: list[str] = [
@@ -284,3 +285,80 @@ def compute_spatial_moments(
     global_std = np.sqrt(np.maximum(global_sq / len(train_df) - global_mean**2, 0.0))
     class_means = class_sum / np.maximum(class_cnt[:, None, None, None], 1)
     return global_mean, global_std, class_means, class_cnt
+
+
+def _phash_one(item: tuple[Path, str, str, int, int]) -> np.ndarray:
+    """Compute a 2D-DCT perceptual hash bit vector for one image."""
+    data_dir, split, img_id, hash_size, highfreq_factor = item
+    img_size = hash_size * highfreq_factor
+    with Image.open(image_path(data_dir, split, img_id)) as im:
+        gray = im.convert("L").resize((img_size, img_size), Image.Resampling.LANCZOS)
+        pixels = np.asarray(gray, dtype=np.float32)
+    dct_low = dctn(pixels, type=2)[:hash_size, :hash_size]
+    median = float(np.median(dct_low))
+    return (dct_low > median).astype(np.uint8).ravel()
+
+
+def compute_phash_bits(
+    data_dir: Path,
+    df: pd.DataFrame,
+    split: str,
+    hash_size: int = 8,
+    highfreq_factor: int = 4,
+    max_workers: int | None = None,
+) -> np.ndarray:
+    """Compute `(N, hash_size**2)` uint8 DCT perceptual hash bit vectors in parallel."""
+    items = [
+        (data_dir, split, row.id, hash_size, highfreq_factor)
+        for row in df.itertuples(index=False)
+    ]
+    workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        bits = list(pool.map(_phash_one, items))
+    return np.vstack(bits) if bits else np.empty((0, hash_size * hash_size), dtype=np.uint8)
+
+
+def find_phash_near_duplicates(
+    bits_a: np.ndarray,
+    ids_a: Sequence[str],
+    max_hamming: int = 8,
+    labels_a: Sequence[int] | None = None,
+    bits_b: np.ndarray | None = None,
+    ids_b: Sequence[str] | None = None,
+) -> pd.DataFrame:
+    """Find image pairs whose pHash Hamming distance is `<= max_hamming`.
+
+    If `bits_b` is `None`, searches unique pairs within `bits_a` (`i < j`).
+    Otherwise searches cross-split pairs between `bits_a` and `bits_b`.
+    """
+    n_bits = bits_a.shape[1]
+    signed_a = 2.0 * bits_a.astype(np.float32) - 1.0
+    if bits_b is None:
+        dists = np.rint((n_bits - signed_a @ signed_a.T) * 0.5).astype(np.int16)
+        rows, cols = np.where(np.triu(dists <= max_hamming, k=1))
+        data: dict = {
+            "id_1": [ids_a[i] for i in rows],
+            "id_2": [ids_a[j] for j in cols],
+            "hamming": dists[rows, cols].astype(int),
+        }
+        if labels_a is not None:
+            l1 = [int(labels_a[i]) for i in rows]
+            l2 = [int(labels_a[j]) for j in cols]
+            data["label_1"] = l1
+            data["label_2"] = l2
+            data["same_label"] = [a == b for a, b in zip(l1, l2)]
+        return pd.DataFrame(data).sort_values("hamming", kind="mergesort").reset_index(drop=True)
+
+    if ids_b is None:
+        raise ValueError("`ids_b` must be provided when `bits_b` is not None.")
+    signed_b = 2.0 * bits_b.astype(np.float32) - 1.0
+    dists = np.rint((n_bits - signed_a @ signed_b.T) * 0.5).astype(np.int16)
+    rows, cols = np.where(dists <= max_hamming)
+    data = {
+        "train_id": [ids_a[i] for i in rows],
+        "test_id": [ids_b[j] for j in cols],
+        "hamming": dists[rows, cols].astype(int),
+    }
+    if labels_a is not None:
+        data["train_label"] = [int(labels_a[i]) for i in rows]
+    return pd.DataFrame(data).sort_values("hamming", kind="mergesort").reset_index(drop=True)
