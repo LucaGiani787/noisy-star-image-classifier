@@ -6,8 +6,12 @@ Primary leaderboard metric: weighted F1-score
 
 from __future__ import annotations
 
+import hashlib
+import io
+import os
 import random
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -26,6 +30,8 @@ PALETTE: list[str] = [
     "#4a3aa7",
     "#e34948",
 ]
+IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
+IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 
 
 def set_seed(seed: int = 42) -> np.random.Generator:
@@ -165,3 +171,85 @@ def show_samples_per_class(
         fig.suptitle(suptitle, fontsize=14, y=1.02)
     plt.tight_layout()
     plt.show()
+
+
+def _inspect_one(item: tuple[Path, str, str, int | None]) -> dict:
+    """Decode one image from memory (single disk read) and compute file + RGB statistics."""
+    data_dir, split, img_id, label = item
+    path = image_path(data_dir, split, img_id)
+    raw_bytes = path.read_bytes()
+    rec: dict = {
+        "id": img_id,
+        "file_bytes": len(raw_bytes),
+        "md5": hashlib.md5(raw_bytes).hexdigest(),
+        "readable": True,
+    }
+    if label is not None:
+        rec["label"] = int(label)
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            rec["width"], rec["height"] = im.size
+            rec["mode"] = im.mode
+            arr = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
+
+        ch_mean = arr.mean(axis=(0, 1))
+        ch_std = arr.std(axis=(0, 1))
+        rec.update(
+            {
+                "mean_r": float(ch_mean[0]),
+                "mean_g": float(ch_mean[1]),
+                "mean_b": float(ch_mean[2]),
+                "std_r": float(ch_std[0]),
+                "std_g": float(ch_std[1]),
+                "std_b": float(ch_std[2]),
+                "brightness": float(arr.mean()),
+                "contrast": float(arr.std()),
+                "min_val": float(arr.min()),
+                "max_val": float(arr.max()),
+                "zero_frac": float((arr == 0.0).mean()),
+                "sat_frac": float((arr == 1.0).mean()),
+                "color_spread": float(ch_mean.max() - ch_mean.min()),
+                "r_minus_b": float(ch_mean[0] - ch_mean[2]),
+            }
+        )
+    except Exception as exc:
+        rec["readable"] = False
+        rec["error"] = str(exc)
+
+    return rec
+
+
+def compute_image_stats(
+    data_dir: Path,
+    df: pd.DataFrame,
+    split: str,
+    max_samples: int | None = None,
+    seed: int = 42,
+    max_workers: int | None = None,
+) -> pd.DataFrame:
+    """Extract file metadata, MD5 hash, and per-image RGB statistics in parallel."""
+    work_df = (
+        df
+        if (max_samples is None or max_samples >= len(df))
+        else df.sample(max_samples, random_state=seed)
+    )
+    has_label = "label" in work_df.columns
+    items = [
+        (data_dir, split, row.id, row.label if has_label else None)
+        for row in work_df.itertuples(index=False)
+    ]
+    workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        records = list(pool.map(_inspect_one, items))
+    return pd.DataFrame(records)
+
+
+def compute_dataset_rgb_stats(stats_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact dataset-wide RGB mean and std from per-image `stats_df`."""
+    mean_rgb = stats_df[["mean_r", "mean_g", "mean_b"]].mean().to_numpy()
+    std_rgb = np.sqrt(
+        stats_df[["std_r", "std_g", "std_b"]].pow(2).mean().to_numpy()
+        + stats_df[["mean_r", "mean_g", "mean_b"]].var(ddof=0).to_numpy()
+    )
+    return mean_rgb, std_rgb
