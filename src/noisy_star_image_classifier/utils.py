@@ -11,6 +11,7 @@ from collections.abc import Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
 
 PALETTE: list[str] = [
     "#2a78d6",
@@ -66,3 +67,20 @@ def apply_plot_style(
                 "axes.titlesize": 12,
             }
         )
+
+
+def print_classification_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    """Print and return Accuracy, Macro Precision/Recall/F1, and Weighted F1."""
+    metrics = {
+        "accuracy": float(accuracy_score(y_true, y_pred)),
+        "precision_macro": float(precision_score(y_true, y_pred, average="macro", zero_division=0)),
+        "recall_macro": float(recall_score(y_true, y_pred, average="macro", zero_division=0)),
+        "f1_macro": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
+        "f1_weighted": float(f1_score(y_true, y_pred, average="weighted", zero_division=0)),
+    }
+    print(f"Accuracy:            {metrics['accuracy']:.4f}")
+    print(f"Precision (macro):   {metrics['precision_macro']:.4f}")
+    print(f"Recall (macro):      {metrics['recall_macro']:.4f}")
+    print(f"F1 score (macro):    {metrics['f1_macro']:.4f}")
+    print(f"F1 score (weighted): {metrics['f1_weighted']:.4f}  <-- Leaderboard metric")
+    return metrics
