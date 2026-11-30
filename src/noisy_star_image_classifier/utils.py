@@ -253,3 +253,34 @@ def compute_dataset_rgb_stats(stats_df: pd.DataFrame) -> tuple[np.ndarray, np.nd
         + stats_df[["mean_r", "mean_g", "mean_b"]].var(ddof=0).to_numpy()
     )
     return mean_rgb, std_rgb
+
+
+def compute_spatial_moments(
+    data_dir: Path,
+    train_df: pd.DataFrame,
+    num_classes: int = 10,
+    image_size: int = 256,
+    split: str = "train",
+    max_workers: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Stream training images to compute global mean/std and per-class mean images."""
+    global_sum = np.zeros((image_size, image_size, 3), dtype=np.float64)
+    global_sq = np.zeros((image_size, image_size, 3), dtype=np.float64)
+    class_sum = np.zeros((num_classes, image_size, image_size, 3), dtype=np.float64)
+    class_cnt = np.zeros(num_classes, dtype=np.int64)
+
+    workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for label, img in pool.map(
+            lambda r: (int(r.label), load_rgb(data_dir, split, r.id).astype(np.float64) / 255.0),
+            train_df.itertuples(index=False),
+        ):
+            global_sum += img
+            global_sq += img * img
+            class_sum[label] += img
+            class_cnt[label] += 1
+
+    global_mean = global_sum / len(train_df)
+    global_std = np.sqrt(np.maximum(global_sq / len(train_df) - global_mean**2, 0.0))
+    class_means = class_sum / np.maximum(class_cnt[:, None, None, None], 1)
+    return global_mean, global_std, class_means, class_cnt
