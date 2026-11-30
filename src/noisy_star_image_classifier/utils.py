@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import random
 from collections.abc import Sequence
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
+from PIL import Image
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
 
 PALETTE: list[str] = [
@@ -84,3 +87,81 @@ def print_classification_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict
     print(f"F1 score (macro):    {metrics['f1_macro']:.4f}")
     print(f"F1 score (weighted): {metrics['f1_weighted']:.4f}  <-- Leaderboard metric")
     return metrics
+
+
+def image_path(data_dir: Path, split: str, image_id: str) -> Path:
+    """Return the local PNG path for `image_id` inside `data_dir / split`."""
+    return Path(data_dir) / split / f"{image_id}.png"
+
+
+def load_rgb(data_dir: Path, split: str, image_id: str) -> np.ndarray:
+    """Load a single image as an `(H, W, 3)` uint8 RGB NumPy array."""
+    with Image.open(image_path(data_dir, split, image_id)) as im:
+        return np.asarray(im.convert("RGB"))
+
+
+def show_image_grid(
+    data_dir: Path,
+    ids: Sequence[str],
+    split: str = "train",
+    titles: Sequence[str] | None = None,
+    cols: int = 5,
+    figsize_per_tile: float = 2.6,
+    suptitle: str | None = None,
+) -> None:
+    """Display a grid of RGB images given a sequence of sample IDs."""
+    n = len(ids)
+    if n == 0:
+        return
+    rows = int(np.ceil(n / cols))
+    fig, axes = plt.subplots(
+        rows,
+        cols,
+        figsize=(figsize_per_tile * cols, figsize_per_tile * rows),
+        squeeze=False,
+    )
+    for ax in axes.flat[n:]:
+        ax.axis("off")
+    for i, (ax, img_id) in enumerate(zip(axes.flat, ids)):
+        ax.imshow(load_rgb(data_dir, split, img_id))
+        ax.set_title(titles[i] if titles is not None else img_id, fontsize=9)
+        ax.axis("off")
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=13, y=1.01)
+    plt.tight_layout()
+    plt.show()
+
+
+def show_samples_per_class(
+    data_dir: Path,
+    train_df: pd.DataFrame,
+    num_classes: int = 10,
+    samples_per_class: int = 3,
+    rng: np.random.Generator | None = None,
+    split: str = "train",
+    suptitle: str = "Random Training Samples per Class",
+) -> None:
+    """Display a `(samples_per_class x num_classes)` grid of random images per class."""
+    generator = rng if rng is not None else np.random.default_rng(42)
+    fig, axes = plt.subplots(
+        samples_per_class,
+        num_classes,
+        figsize=(2.0 * num_classes, 2.2 * samples_per_class),
+        squeeze=False,
+    )
+    for k in range(num_classes):
+        class_ids = train_df.loc[train_df["label"] == k, "id"].to_numpy()
+        chosen = generator.choice(class_ids, size=min(samples_per_class, len(class_ids)), replace=False)
+        for row, img_id in enumerate(chosen):
+            ax = axes[row, k]
+            ax.imshow(load_rgb(data_dir, split, img_id))
+            ax.axis("off")
+            if row == 0:
+                ax.set_title(f"Class {k}\n(n={len(class_ids)})", fontsize=10)
+        for row in range(len(chosen), samples_per_class):
+            axes[row, k].axis("off")
+
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=14, y=1.02)
+    plt.tight_layout()
+    plt.show()
