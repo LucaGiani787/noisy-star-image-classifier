@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 from scipy.fft import dctn
+from scipy.ndimage import gaussian_filter
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
 
 PALETTE: list[str] = [
@@ -362,3 +363,309 @@ def find_phash_near_duplicates(
     if labels_a is not None:
         data["train_label"] = [int(labels_a[i]) for i in rows]
     return pd.DataFrame(data).sort_values("hamming", kind="mergesort").reset_index(drop=True)
+
+
+def extract_efficientnet_embeddings(
+    data_dir: Path,
+    ids: Sequence[str],
+    split: str = "train",
+    image_size: int = 224,
+    batch_size: int = 64,
+    device: str | None = None,
+    cache_path: Path | None = None,
+    force_recompute: bool = False,
+) -> tuple[np.ndarray, list[str]]:
+    """Extract L2-normalized 1,280-d EfficientNet-B0 GAP embeddings (with optional `.npz` cache)."""
+    id_list = [str(i) for i in ids]
+
+    # Reuse cached embeddings when present and aligned with the requested ID order
+    if cache_path is not None and cache_path.is_file() and not force_recompute:
+        with np.load(cache_path, allow_pickle=False) as cached:
+            cached_ids = cached["ids"].astype(str).tolist()
+            if cached_ids == id_list:
+                return cached["embeddings"].astype(np.float32), cached_ids
+
+    import torch
+    import torch.nn.functional as F
+    import torchvision
+    from torch.utils.data import DataLoader, Dataset
+    from torchvision import transforms
+
+    torch_device = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+
+    transform = transforms.Compose(
+        [
+            transforms.Resize((image_size, image_size)),
+            transforms.ToTensor(),
+            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+        ]
+    )
+
+    class _ImageIdDataset(Dataset):
+        def __init__(self, sample_ids: list[str]) -> None:
+            self.sample_ids = sample_ids
+
+        def __len__(self) -> int:
+            return len(self.sample_ids)
+
+        def __getitem__(self, idx: int):
+            img_id = self.sample_ids[idx]
+            with Image.open(image_path(data_dir, split, img_id)) as im:
+                tensor = transform(im.convert("RGB"))
+            return tensor, img_id
+
+    loader = DataLoader(
+        _ImageIdDataset(id_list),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=(torch_device.type == "cuda"),
+    )
+
+    # General-purpose pretrained EfficientNet-B0 with classifier head removed (1,280-d GAP vector)
+    weights = torchvision.models.EfficientNet_B0_Weights.IMAGENET1K_V1
+    model = torchvision.models.efficientnet_b0(weights=weights)
+    model.classifier = torch.nn.Identity()
+    model.requires_grad_(False)
+    model = model.to(torch_device).eval()
+
+    embeddings: list[np.ndarray] = []
+    extracted_ids: list[str] = []
+    with torch.inference_mode():
+        for images, batch_ids in loader:
+            features = model(images.to(torch_device))
+            # L2-normalize so dot product directly equals cosine similarity
+            features = F.normalize(features, p=2, dim=1)
+            embeddings.append(features.cpu().numpy())
+            extracted_ids.extend(batch_ids)
+
+    matrix = np.concatenate(embeddings, axis=0).astype(np.float32)
+    assert matrix.shape == (len(id_list), 1280), f"Unexpected embedding shape: {matrix.shape}"
+    assert extracted_ids == id_list, "Extracted ID order does not match input IDs."
+    assert np.isfinite(matrix).all(), "Non-finite values detected in embeddings."
+    assert np.allclose(np.linalg.norm(matrix, axis=1), 1.0, atol=1e-5), "Embeddings are not unit-normalized."
+
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(cache_path, ids=np.asarray(extracted_ids, dtype=str), embeddings=matrix)
+
+    return matrix, extracted_ids
+
+
+def compute_cosine_similarity_candidates(
+    embeddings: np.ndarray,
+    image_ids: Sequence[str],
+    top_k: int = 5,
+) -> tuple[np.ndarray, pd.DataFrame]:
+    """Compute pairwise cosine similarities and return unique top-k neighbor candidate pairs."""
+    ids = np.asarray(image_ids, dtype=str)
+    # Embeddings are unit-normalized, so the Gram matrix gives pairwise cosine similarities
+    similarity_matrix = np.clip(embeddings @ embeddings.T, -1.0, 1.0)
+    np.fill_diagonal(similarity_matrix, -np.inf)
+
+    pairs: list[tuple[str, str, float]] = []
+    for i in range(len(ids)):
+        nearest = np.argsort(-similarity_matrix[i], kind="stable")[:top_k]
+        for j in nearest:
+            id_a, id_b = (ids[i], ids[j]) if ids[i] < ids[j] else (ids[j], ids[i])
+            pairs.append((str(id_a), str(id_b), float(similarity_matrix[i, j])))
+
+    cosine_pairs = (
+        pd.DataFrame(pairs, columns=["id_a", "id_b", "cosine"])
+        .sort_values("cosine", ascending=False, kind="mergesort")
+        .drop_duplicates(subset=["id_a", "id_b"])
+        .reset_index(drop=True)
+    )
+    assert (cosine_pairs["id_a"] != cosine_pairs["id_b"]).all()
+    assert not cosine_pairs.duplicated(["id_a", "id_b"]).any()
+    return similarity_matrix, cosine_pairs
+
+
+def show_nearest_neighbors(
+    data_dir: Path,
+    query_idx: int,
+    image_ids: Sequence[str],
+    labels_lookup: dict[str, int] | pd.Series,
+    similarity_matrix: np.ndarray,
+    top_k: int = 5,
+    split: str = "train",
+    suptitle: str = "Cosine Similarity — Image Retrieval",
+) -> None:
+    """Plot a query image alongside its `top_k` most similar neighbors by cosine similarity."""
+    neighbors = np.argsort(-similarity_matrix[query_idx], kind="stable")[:top_k]
+    fig, axes = plt.subplots(1, top_k + 1, figsize=(3.0 * (top_k + 1), 3.8))
+    for ax, idx in zip(axes, [query_idx, *neighbors.tolist()]):
+        img_id = str(image_ids[idx])
+        label = int(labels_lookup[img_id])
+        ax.imshow(load_rgb(data_dir, split, img_id))
+        if idx == query_idx:
+            ax.set_title(f"Query Image\n{img_id}\nLabel: {label}", color="#d64541", fontsize=10)
+        else:
+            ax.set_title(
+                f"{img_id}\nLabel: {label}\nCosine: {similarity_matrix[query_idx, idx]:.4f}",
+                fontsize=10,
+            )
+        ax.axis("off")
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=13, y=1.02)
+    plt.tight_layout()
+    plt.show()
+
+
+def _prepare_gray_small(item: tuple[Path, str, str, int]) -> np.ndarray:
+    """Convert one image to grayscale, apply mild Gaussian smoothing, and downsample for correlation."""
+    data_dir, split, img_id, corr_size = item
+    with Image.open(image_path(data_dir, split, img_id)) as im:
+        gray = np.asarray(im.convert("L"), dtype=np.float32)
+    smoothed = gaussian_filter(gray, sigma=0.8)
+    resized = Image.fromarray(smoothed).resize((corr_size, corr_size), Image.Resampling.BOX)
+    return np.asarray(resized, dtype=np.float32)
+
+
+def verify_duplicate_candidates(
+    data_dir: Path,
+    phash_pairs: pd.DataFrame,
+    cosine_pairs: pd.DataFrame,
+    image_ids: Sequence[str],
+    similarity_matrix: np.ndarray,
+    phash_bits: np.ndarray,
+    split: str = "train",
+    corr_size: int = 64,
+    batch_size: int = 512,
+    device: str | None = None,
+    max_workers: int | None = None,
+) -> pd.DataFrame:
+    """Merge pHash and cosine candidate pairs and score each via D4-invariant Pearson pixel correlation."""
+    import torch
+    import torch.nn.functional as F
+
+    # Normalize pair column names (`id_1`/`id_2` or `id_a`/`id_b`) and canonicalize ID ordering
+    def _canonical_pairs(df: pd.DataFrame) -> pd.DataFrame:
+        cols = ["id_a", "id_b"] if {"id_a", "id_b"}.issubset(df.columns) else ["id_1", "id_2"]
+        if len(df) == 0:
+            return pd.DataFrame(columns=["id_a", "id_b"])
+        arr = np.sort(df[cols].astype(str).to_numpy(), axis=1)
+        return pd.DataFrame(arr, columns=["id_a", "id_b"]).drop_duplicates()
+
+    p_df = _canonical_pairs(phash_pairs)
+    c_df = _canonical_pairs(cosine_pairs)
+
+    candidate_pairs = p_df.merge(c_df, on=["id_a", "id_b"], how="outer", indicator=True)
+    candidate_pairs["from_phash"] = candidate_pairs["_merge"] != "right_only"
+    candidate_pairs["from_cosine"] = candidate_pairs["_merge"] != "left_only"
+    candidate_pairs.drop(columns="_merge", inplace=True)
+
+    # Map IDs to integer indices for fast matrix lookups
+    id_list = [str(i) for i in image_ids]
+    id_to_idx = {img_id: idx for idx, img_id in enumerate(id_list)}
+    idx_a = candidate_pairs["id_a"].map(id_to_idx).to_numpy()
+    idx_b = candidate_pairs["id_b"].map(id_to_idx).to_numpy()
+
+    candidate_pairs["cosine"] = similarity_matrix[idx_a, idx_b]
+    candidate_pairs["phash_dist"] = (phash_bits[idx_a] != phash_bits[idx_b]).sum(axis=1).astype(int)
+
+    # Prepare smoothed 64x64 grayscale tensors in parallel
+    workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
+    items = [(data_dir, split, img_id, corr_size) for img_id in id_list]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        small_images = np.stack(list(pool.map(_prepare_gray_small, items)))
+
+    torch_device = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+
+    # Zero-mean and L2-normalize each image so the inner product equals Pearson correlation
+    pixel_tensor = torch.from_numpy(small_images).to(torch_device).flatten(start_dim=1)
+    pixel_tensor = pixel_tensor - pixel_tensor.mean(dim=1, keepdim=True)
+    valid_images = pixel_tensor.norm(dim=1) > 1e-6
+    pixel_tensor = F.normalize(pixel_tensor, p=2, dim=1).reshape(-1, corr_size, corr_size)
+
+    def _apply_d4(images: torch.Tensor, t: int) -> torch.Tensor:
+        # t = 0..3: rotations by t * 90 deg; t = 4..7: same rotations after horizontal flip
+        if t >= 4:
+            images = torch.flip(images, dims=(-1,))
+        return torch.rot90(images, k=t % 4, dims=(-2, -1))
+
+    # Evaluate all 8 D4 orientations per candidate pair and keep the highest correlation
+    idx_a_t = torch.tensor(idx_a, dtype=torch.long, device=torch_device)
+    idx_b_t = torch.tensor(idx_b, dtype=torch.long, device=torch_device)
+    correlations: list[float] = []
+    best_transforms: list[int] = []
+    with torch.inference_mode():
+        for start in range(0, len(candidate_pairs), batch_size):
+            end = start + batch_size
+            a = pixel_tensor[idx_a_t[start:end]]
+            b = pixel_tensor[idx_b_t[start:end]]
+            scores = torch.stack([(a * _apply_d4(b, t)).sum(dim=(-2, -1)) for t in range(8)], dim=1)
+            best_scores, best_d4 = scores.max(dim=1)
+
+            both_valid = valid_images[idx_a_t[start:end]] & valid_images[idx_b_t[start:end]]
+            best_scores[~both_valid] = torch.nan
+
+            correlations.extend(best_scores.cpu().tolist())
+            best_transforms.extend(best_d4.cpu().tolist())
+
+    candidate_pairs["pix_corr"] = np.clip(correlations, -1.0, 1.0)
+    candidate_pairs["best_d4"] = best_transforms
+    return candidate_pairs.sort_values("pix_corr", ascending=False, kind="mergesort").reset_index(drop=True)
+
+
+def build_duplicate_groups(
+    train_df: pd.DataFrame,
+    duplicate_pairs: pd.DataFrame,
+    exact_hash_df: pd.DataFrame | None = None,
+    hash_col: str = "md5",
+) -> tuple[pd.Series, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Group verified duplicate images via Union-Find and detect label-conflicting groups."""
+    parent: dict[str, str] = {str(img_id): str(img_id) for img_id in train_df["id"]}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: str, b: str) -> None:
+        root_a, root_b = _find(a), _find(b)
+        if root_a != root_b:
+            # Canonical group ID is the lexicographically smallest image ID in the group
+            parent[max(root_a, root_b)] = min(root_a, root_b)
+
+    # Union exact duplicates first if a hash table is supplied
+    if exact_hash_df is not None and hash_col in exact_hash_df.columns:
+        for _, grp in exact_hash_df.dropna(subset=[hash_col]).groupby(hash_col):
+            grp_ids = grp["id"].astype(str).tolist()
+            for img_id in grp_ids[1:]:
+                _union(grp_ids[0], img_id)
+
+    # Union all verified near-duplicate pairs
+    for pair in duplicate_pairs.itertuples(index=False):
+        _union(str(pair.id_a), str(pair.id_b))
+
+    grouped = train_df[["id", "label"]].copy()
+    grouped["group_id"] = grouped["id"].astype(str).map(_find)
+    group_map = grouped.set_index("id")["group_id"]
+
+    # Sanity check: every verified duplicate pair must belong to the same group
+    if len(duplicate_pairs) > 0:
+        assert (duplicate_pairs["id_a"].map(group_map) == duplicate_pairs["id_b"].map(group_map)).all()
+
+    group_summary = (
+        grouped.groupby("group_id")
+        .agg(
+            n_images=("id", "size"),
+            n_labels=("label", "nunique"),
+            labels=("label", lambda s: sorted(s.unique().tolist())),
+            image_ids=("id", list),
+        )
+        .reset_index()
+    )
+    duplicate_groups = group_summary[group_summary["n_images"] > 1].copy().reset_index(drop=True)
+    conflicting_groups = duplicate_groups[duplicate_groups["n_labels"] > 1].copy().reset_index(drop=True)
+    return group_map, group_summary, duplicate_groups, conflicting_groups
