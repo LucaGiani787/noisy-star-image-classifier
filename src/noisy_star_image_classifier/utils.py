@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import random
 from collections.abc import Sequence
@@ -829,3 +830,236 @@ def plot_fold_distribution(
 
     plt.tight_layout()
     plt.show()
+
+
+def _noise_est_one(item: tuple[Path, str, str, float]) -> dict[str, str | float]:
+    """Estimate high-frequency noise as the std of the Gaussian high-pass residual on grayscale pixels."""
+    data_dir, split, img_id, sigma = item
+    with Image.open(image_path(data_dir, split, img_id)) as im:
+        gray = np.asarray(im.convert("L"), dtype=np.float32)
+    residual = gray - gaussian_filter(gray, sigma=sigma)
+    return {"id": img_id, "noise_est": float(residual.std())}
+
+
+def compute_noise_estimates(
+    data_dir: Path,
+    ids: Sequence[str],
+    split: str = "train",
+    sigma: float = 0.8,
+    max_workers: int | None = None,
+) -> pd.DataFrame:
+    """Compute high-pass residual noise estimates in parallel for a sequence of image IDs."""
+    items = [(data_dir, split, str(img_id), sigma) for img_id in ids]
+    workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        records = list(pool.map(_noise_est_one, items))
+    return pd.DataFrame(records)
+
+
+def build_cleaning_decisions(
+    folds_df: pd.DataFrame,
+    global_exclusions: pd.DataFrame,
+    photometric_df: pd.DataFrame,
+    n_folds: int = 5,
+    noise_quantile: float = 0.95,
+    brightness_quantile: float = 0.95,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Compute fold-specific train-only cleaning thresholds and flags while keeping validation folds fixed."""
+    quality_records: list[dict] = [
+        {
+            "id": str(r.id),
+            "issue": str(r.reason),
+            "decision": "exclude",
+            "scope": "global",
+            "fold": None,
+        }
+        for r in global_exclusions.itertuples(index=False)
+    ]
+    threshold_records: list[dict] = []
+    summary_records: list[dict] = []
+
+    cleaning_df = folds_df.merge(
+        photometric_df[["id", "brightness", "noise_est"]],
+        on="id",
+        how="left",
+        validate="one_to_one",
+    )
+    assert cleaning_df[["brightness", "noise_est"]].notna().all().all(), (
+        "Missing brightness or noise_est values in cleaning_df."
+    )
+
+    for fold in range(n_folds):
+        # Compute thresholds strictly on the training split of this fold so validation never leaks
+        fold_train = cleaning_df[cleaning_df["fold"] != fold].copy()
+
+        noise_thr = float(fold_train["noise_est"].quantile(noise_quantile))
+        bright_thr = float(fold_train["brightness"].quantile(brightness_quantile))
+        high_noise = fold_train[fold_train["noise_est"] > noise_thr]
+        high_brightness = fold_train[fold_train["brightness"] > bright_thr]
+
+        # Flag duplicate groups within this training fold that carry conflicting class labels
+        labels_per_group = fold_train.groupby("group_id")["label"].nunique()
+        conflict_group_ids = labels_per_group[labels_per_group > 1].index
+        label_conflicts = fold_train[fold_train["group_id"].isin(conflict_group_ids)]
+
+        flags = {
+            "high_noise": high_noise,
+            "high_brightness": high_brightness,
+            "label_conflict": label_conflicts,
+        }
+        for issue, subset in flags.items():
+            for img_id in subset["id"]:
+                quality_records.append(
+                    {
+                        "id": str(img_id),
+                        "issue": issue,
+                        "decision": "flag",
+                        "scope": "train_only",
+                        "fold": fold,
+                    }
+                )
+
+        flagged_ids = set(high_noise["id"]) | set(high_brightness["id"]) | set(label_conflicts["id"])
+        threshold_records.append(
+            {
+                "fold": fold,
+                "noise_threshold": noise_thr,
+                "brightness_threshold": bright_thr,
+            }
+        )
+        summary_records.append(
+            {
+                "fold": fold,
+                "train_images": len(fold_train),
+                "high_noise": len(high_noise),
+                "high_brightness": len(high_brightness),
+                "label_conflict": len(label_conflicts),
+                "total_flagged": len(flagged_ids),
+                "remaining_if_all_removed": len(fold_train) - len(flagged_ids),
+            }
+        )
+
+    data_quality = pd.DataFrame(quality_records)
+    data_quality["fold"] = data_quality["fold"].astype("Int64")
+    cleaning_thresholds = pd.DataFrame(threshold_records)
+    cleaning_summary = pd.DataFrame(summary_records)
+
+    # Guardrail: a validation image must never carry a train_only flag for its own fold
+    for fold in range(n_folds):
+        val_ids = set(folds_df.loc[folds_df["fold"] == fold, "id"])
+        fold_flags = set(
+            data_quality.loc[
+                (data_quality["scope"] == "train_only") & (data_quality["fold"] == fold), "id"
+            ]
+        )
+        assert val_ids.isdisjoint(fold_flags), f"Validation leakage detected in fold {fold}."
+
+    return data_quality, cleaning_thresholds, cleaning_summary
+
+
+def export_cleaned_dataset(
+    metadata_dir: Path,
+    train_manifest: pd.DataFrame,
+    test_df: pd.DataFrame,
+    image_stats_df: pd.DataFrame,
+    candidate_pairs: pd.DataFrame,
+    duplicate_pairs: pd.DataFrame,
+    duplicate_groups: pd.DataFrame,
+    conflicting_groups: pd.DataFrame,
+    global_exclusions: pd.DataFrame,
+    folds_df: pd.DataFrame,
+    data_quality: pd.DataFrame,
+    cleaning_thresholds: pd.DataFrame,
+    cleaning_summary: pd.DataFrame,
+    alien_ids: Sequence[str],
+    config_params: dict,
+) -> tuple[dict, dict]:
+    """Validate final cleaning & fold invariants, export CSV tables, and write version/summary JSONs."""
+    out_dir = Path(metadata_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    n_folds = int(config_params["n_folds"])
+    alien_set = {str(i) for i in alien_ids}
+
+    # Final uniqueness and partition integrity checks
+    assert train_manifest["id"].is_unique
+    assert test_df["id"].is_unique
+    assert folds_df["id"].is_unique
+    assert global_exclusions["id"].is_unique
+
+    original_ids = set(train_manifest["id"])
+    reference_ids = set(folds_df["id"])
+    excluded_ids = set(global_exclusions["id"])
+    assert reference_ids.isdisjoint(excluded_ids)
+    assert reference_ids | excluded_ids == original_ids
+    assert alien_set.issubset(excluded_ids)
+    assert reference_ids.isdisjoint(alien_set)
+
+    assert folds_df["fold"].isin(range(n_folds)).all()
+    assert (folds_df.groupby("group_id")["fold"].nunique() == 1).all()
+
+    # Verify every fold's train_only flags lie strictly inside that fold's training split
+    for fold in range(n_folds):
+        train_ids = set(folds_df.loc[folds_df["fold"] != fold, "id"])
+        val_ids = set(folds_df.loc[folds_df["fold"] == fold, "id"])
+        fold_flags = set(
+            data_quality.loc[
+                (data_quality["scope"] == "train_only") & (data_quality["fold"] == fold), "id"
+            ]
+        )
+        assert train_ids.isdisjoint(val_ids)
+        assert fold_flags.issubset(train_ids)
+
+    # Enrich manifest and test index with relative paths and export status flags
+    final_train_manifest = train_manifest.copy()
+    final_train_manifest["relative_path"] = "train/" + final_train_manifest["id"].astype(str) + ".png"
+    final_train_manifest["global_excluded"] = final_train_manifest["id"].isin(excluded_ids)
+
+    test_index = test_df[["id"]].copy()
+    test_index["relative_path"] = "test/" + test_index["id"].astype(str) + ".png"
+
+    final_duplicate_pairs = duplicate_pairs.copy()
+    final_duplicate_pairs["status"] = "grouped_candidate"
+
+    output_tables: dict[str, pd.DataFrame] = {
+        "train_manifest.csv": final_train_manifest,
+        "test_index.csv": test_index,
+        "image_stats.csv": image_stats_df,
+        "duplicate_pairs.csv": final_duplicate_pairs,
+        "duplicate_groups.csv": duplicate_groups,
+        "global_exclusions.csv": global_exclusions,
+        "folds.csv": folds_df,
+        "data_quality.csv": data_quality,
+        "cleaning_thresholds.csv": cleaning_thresholds,
+        "cleaning_summary.csv": cleaning_summary,
+    }
+    for filename, table in output_tables.items():
+        table.to_csv(out_dir / filename, index=False)
+
+    # Record pipeline settings and SHA-256 digests of every exported CSV table
+    data_config = dict(config_params)
+    data_config["metadata_hashes"] = {
+        filename: hashlib.sha256((out_dir / filename).read_bytes()).hexdigest()
+        for filename in output_tables
+    }
+    (out_dir / "data_version.json").write_text(json.dumps(data_config, indent=4) + "\n", encoding="utf-8")
+
+    eda_summary = {
+        "original_train_images": len(final_train_manifest),
+        "test_images": len(test_index),
+        "alien_images": len(alien_set),
+        "global_exclusions": len(global_exclusions),
+        "reference_images": len(folds_df),
+        "duplicate_candidate_pairs": len(candidate_pairs),
+        "selected_duplicate_pairs": len(final_duplicate_pairs),
+        "duplicate_groups": len(duplicate_groups),
+        "conflicting_groups": len(conflicting_groups),
+        "fold_sizes": {
+            str(fold): int(n) for fold, n in folds_df["fold"].value_counts().sort_index().items()
+        },
+        "class_counts": {
+            str(label): int(n) for label, n in folds_df["label"].value_counts().sort_index().items()
+        },
+    }
+    (out_dir / "eda_summary.json").write_text(json.dumps(eda_summary, indent=4) + "\n", encoding="utf-8")
+    return data_config, eda_summary
