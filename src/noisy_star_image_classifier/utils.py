@@ -22,6 +22,7 @@ from scipy.fft import dctn
 from scipy.ndimage import gaussian_filter
 from sklearn.cluster import KMeans
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+from sklearn.model_selection import StratifiedGroupKFold
 
 PALETTE: list[str] = [
     "#2a78d6",
@@ -716,3 +717,115 @@ def show_cluster_samples(
             figsize_per_tile=2.25,
             suptitle=f"Cluster {cluster_id} — {len(cluster_images)} Images (showing {n_draw})",
         )
+
+
+def create_stratified_group_folds(
+    train_manifest: pd.DataFrame,
+    train_stats: pd.DataFrame,
+    alien_ids: Sequence[str],
+    n_splits: int = 5,
+    num_classes: int = 10,
+    image_size: int = 256,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Exclude invalid/alien/exact-duplicate images and assign leakage-free StratifiedGroupKFold splits."""
+    # 1. Exclude structurally invalid images first
+    invalid_mask = (
+        (~train_stats["readable"])
+        | (train_stats["width"] != image_size)
+        | (train_stats["height"] != image_size)
+        | (train_stats["mode"] != "RGB")
+    )
+    exclusions: list[dict[str, str]] = [
+        {"id": str(img_id), "reason": "invalid_image"}
+        for img_id in train_stats.loc[invalid_mask, "id"]
+    ]
+    already_out = {e["id"] for e in exclusions}
+
+    # 2. Exclude K-Means-identified alien intruders
+    alien_set = {str(i) for i in alien_ids}
+    exclusions.extend(
+        {"id": img_id, "reason": "alien_intruder"}
+        for img_id in sorted(alien_set)
+        if img_id not in already_out
+    )
+    excluded_ids = {e["id"] for e in exclusions}
+
+    # Merge exact MD5 hashes onto the retained manifest
+    ref = train_manifest[~train_manifest["id"].isin(excluded_ids)].merge(
+        train_stats[["id", "md5"]], on="id", how="left", validate="one_to_one"
+    )
+    assert ref["md5"].notna().all(), "Missing MD5 hashes on retained training images."
+
+    # 3. Handle exact duplicates: conflicting labels -> drop group; same label -> keep first ID
+    for _, grp in ref.groupby("md5"):
+        if len(grp) == 1:
+            continue
+        grp_ids = sorted(grp["id"].astype(str).tolist())
+        if grp["label"].nunique() > 1:
+            exclusions.extend({"id": i, "reason": "exact_duplicate_label_conflict"} for i in grp_ids)
+        else:
+            exclusions.extend({"id": i, "reason": "redundant_exact_duplicate"} for i in grp_ids[1:])
+
+    global_exclusions = pd.DataFrame(exclusions, columns=["id", "reason"])
+    reference_manifest = (
+        ref[~ref["id"].isin(global_exclusions["id"])]
+        .sort_values("id")
+        .reset_index(drop=True)
+    )
+
+    assert reference_manifest["id"].is_unique
+    assert not reference_manifest["id"].isin(alien_set).any()
+    assert reference_manifest["label"].nunique() == num_classes
+    assert len(reference_manifest) + len(global_exclusions) == len(train_stats)
+
+    # 4. Build stratified group folds keeping every duplicate group strictly in a single fold
+    folds_df = reference_manifest[["id", "label", "group_id"]].copy()
+    folds_df["fold"] = -1
+
+    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    for fold, (train_idx, val_idx) in enumerate(
+        sgkf.split(X=folds_df, y=folds_df["label"], groups=folds_df["group_id"])
+    ):
+        folds_df.loc[val_idx, "fold"] = fold
+        train_part, val_part = folds_df.iloc[train_idx], folds_df.iloc[val_idx]
+        # Verify zero group leakage and full class representation in both splits
+        assert set(train_part["group_id"]).isdisjoint(set(val_part["group_id"]))
+        assert train_part["label"].nunique() == num_classes
+        assert val_part["label"].nunique() == num_classes
+
+    assert folds_df["id"].is_unique
+    assert folds_df["fold"].isin(range(n_splits)).all()
+    assert (folds_df.groupby("group_id")["fold"].nunique() == 1).all()
+    assert set(folds_df["id"]).isdisjoint(alien_set)
+
+    fold_distribution = pd.crosstab(folds_df["label"], folds_df["fold"])
+    fold_distribution["Total"] = fold_distribution.sum(axis=1)
+    return folds_df, global_exclusions, fold_distribution
+
+
+def plot_fold_distribution(
+    fold_distribution: pd.DataFrame,
+    title: str = "Class Distribution Across Folds",
+) -> None:
+    """Plot an annotated heatmap of sample counts per class across CV folds."""
+    data = fold_distribution.drop(columns="Total", errors="ignore")
+    values = data.to_numpy()
+
+    fig, ax = plt.subplots(figsize=(8.5, 6.0))
+    im = ax.imshow(values, cmap="Blues", aspect="auto")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Images")
+
+    ax.set_xticks(range(data.shape[1]), [f"Fold {c}" for c in data.columns])
+    ax.set_yticks(range(data.shape[0]), [f"Class {r}" for r in data.index])
+    ax.set(title=title, xlabel="Fold", ylabel="Class")
+    ax.grid(False)
+
+    threshold = values.max() * 0.55 if values.size else 0.0
+    for i in range(values.shape[0]):
+        for j in range(values.shape[1]):
+            color = "white" if values[i, j] >= threshold else "#1a1a1a"
+            ax.text(j, i, str(int(values[i, j])), ha="center", va="center", color=color, fontsize=10)
+
+    plt.tight_layout()
+    plt.show()
