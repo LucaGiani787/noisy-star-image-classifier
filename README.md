@@ -1,6 +1,6 @@
 # noisy-star-image-classifier
 
-Multi-class image classification of noisy 256×256 astronomical telescope imagery for the **Mission: Flying SPAGHETTI** Kaggle challenge (ANNDL).
+Multi-class image classification of noisy 256×256 astronomical telescope imagery for the **Mission: Flying SPAGHETTI** Kaggle challenge.
 
 ---
 
@@ -40,20 +40,24 @@ test_00002,0
 
 ---
 
-## Project Structure
+## Setup
 
-```text
-noisy-star-image-classifier/
-├── data/                               # Raw and processed datasets (gitignored)
-├── models/                             # Saved model weights/checkpoints (gitignored)
-├── notebooks/                          # Jupyter notebooks for exploration & visualization
-├── scripts/                            # Entry-point scripts (train.py, evaluate.py)
-├── src/
-│   └── noisy_star_image_classifier/    # Core reusable package
-│       ├── __init__.py
-│       ├── dataset.py                  # Data loaders & image transforms
-│       ├── model.py                    # CNN / Vision Transformer architectures
-│       └── utils.py                    # Metrics, logging, helper functions
-├── pyproject.toml
-└── README.md
+This project uses [`uv`](https://docs.astral.sh/uv/) with Python `>=3.13`:
+
+```bash
+uv sync
 ```
+
+Place the competition files (`train.csv`, `sample_submission.csv`, `train/`, and `test/`) inside the local `data/` directory.
+
+---
+
+## EDA & Data Cleaning
+
+Run `notebooks/eda.ipynb` (backed by reusable utilities in `src/noisy_star_image_classifier/utils.py`) to execute the full exploratory analysis, anomaly/duplicate detection, leakage-free CV splitting, and metadata export pipeline:
+
+1. **Integrity & Distribution Analysis** — Verifies `4,328` training and `14,736` test `256 x 256` RGB PNGs, measures the `8.96x` class imbalance (Class 2: `744` vs. Class 4: `83`), and establishes a majority-class dummy baseline (`0.0504` **Weighted F1**).
+2. **Photometric, Color & Spatial Profiling** — Computes dataset-wide RGB statistics (mean `[0.2159, 0.2101, 0.2040]`, std `[0.1798, 0.1688, 0.1605]`), train-vs-test distributions, per-class color profiles, global/per-class mean images, and a statistical outlier gallery.
+3. **Duplicate Detection & Grouping** — Screens exact MD5 hashes (`0` exact duplicates), 64-bit DCT perceptual hashes (pHash), and top-5 EfficientNet-B0 cosine similarity neighbors; verifies candidates under all 8 dihedral (D4) rotations/flips via Pearson pixel correlation (`pix_corr >= 0.98` yields `387` pairs across `237` groups, `553` images, `41` label-conflicting groups).
+4. **Alien Intruder Detection** — Unsupervised 3-cluster K-Means on L2-normalized EfficientNet-B0 embeddings isolates `332` alien intruders (`7.67%`), leaving `3,996` clean star images.
+5. **Cross-Validation & Cleaning Export** — Builds `5` leakage-free `StratifiedGroupKFold` splits keeping duplicate groups isolated within a single fold (`798–801` validation images per fold), computes fold-specific `train_only` photometric/conflict flags without touching validation folds, and exports versioned CSV/JSON metadata (including `folds.csv`, `data_quality.csv`, `global_exclusions.csv`, `data_version.json`, and `eda_summary.json`) to `data/metadata/`.

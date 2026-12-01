@@ -1,0 +1,1065 @@
+"""Metrics, reproducibility seeding, visualization, and EDA helper utilities.
+
+Primary leaderboard metric: weighted F1-score
+(`sklearn.metrics.f1_score(y_true, y_pred, average="weighted", zero_division=0)`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import random
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from PIL import Image
+from scipy.fft import dctn
+from scipy.ndimage import gaussian_filter
+from sklearn.cluster import KMeans
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+from sklearn.model_selection import StratifiedGroupKFold
+
+PALETTE: list[str] = [
+    "#2a78d6",
+    "#eb6834",
+    "#1baf7a",
+    "#eda100",
+    "#e87ba4",
+    "#008300",
+    "#4a3aa7",
+    "#e34948",
+]
+IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
+IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
+
+
+def set_seed(seed: int = 42) -> np.random.Generator:
+    """Seed Python, NumPy (and PyTorch if installed) and return a seeded NumPy Generator."""
+    random.seed(seed)
+    np.random.seed(seed)
+    try:
+        import torch
+
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except ImportError:
+        pass
+    return np.random.default_rng(seed)
+
+
+def apply_plot_style(
+    palette: Sequence[str] | None = None,
+    font_scale: float = 1.1,
+) -> None:
+    """Configure the shared colour-blind-safe plot style (seaborn or matplotlib fallback)."""
+    colors = list(palette) if palette is not None else PALETTE
+    try:
+        import seaborn as sns
+
+        sns.set_theme(
+            style="whitegrid",
+            palette=colors,
+            font_scale=font_scale,
+            rc={"grid.color": "#e1e0d9", "axes.edgecolor": "#c3c2b7", "lines.linewidth": 2},
+        )
+    except ImportError:
+        plt.rcParams.update(
+            {
+                "axes.prop_cycle": plt.cycler(color=colors),
+                "axes.grid": True,
+                "grid.color": "#e1e0d9",
+                "axes.edgecolor": "#c3c2b7",
+                "lines.linewidth": 2,
+                "font.size": 11,
+                "axes.titlesize": 12,
+            }
+        )
+
+
+def print_classification_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    """Print and return Accuracy, Macro Precision/Recall/F1, and Weighted F1."""
+    metrics = {
+        "accuracy": float(accuracy_score(y_true, y_pred)),
+        "precision_macro": float(precision_score(y_true, y_pred, average="macro", zero_division=0)),
+        "recall_macro": float(recall_score(y_true, y_pred, average="macro", zero_division=0)),
+        "f1_macro": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
+        "f1_weighted": float(f1_score(y_true, y_pred, average="weighted", zero_division=0)),
+    }
+    print(f"Accuracy:            {metrics['accuracy']:.4f}")
+    print(f"Precision (macro):   {metrics['precision_macro']:.4f}")
+    print(f"Recall (macro):      {metrics['recall_macro']:.4f}")
+    print(f"F1 score (macro):    {metrics['f1_macro']:.4f}")
+    print(f"F1 score (weighted): {metrics['f1_weighted']:.4f}  <-- Leaderboard metric")
+    return metrics
+
+
+def image_path(data_dir: Path, split: str, image_id: str) -> Path:
+    """Return the local PNG path for `image_id` inside `data_dir / split`."""
+    return Path(data_dir) / split / f"{image_id}.png"
+
+
+def load_rgb(data_dir: Path, split: str, image_id: str) -> np.ndarray:
+    """Load a single image as an `(H, W, 3)` uint8 RGB NumPy array."""
+    with Image.open(image_path(data_dir, split, image_id)) as im:
+        return np.asarray(im.convert("RGB"))
+
+
+def show_image_grid(
+    data_dir: Path,
+    ids: Sequence[str],
+    split: str = "train",
+    titles: Sequence[str] | None = None,
+    cols: int = 5,
+    figsize_per_tile: float = 2.6,
+    suptitle: str | None = None,
+) -> None:
+    """Display a grid of RGB images given a sequence of sample IDs."""
+    n = len(ids)
+    if n == 0:
+        return
+    rows = int(np.ceil(n / cols))
+    fig, axes = plt.subplots(
+        rows,
+        cols,
+        figsize=(figsize_per_tile * cols, figsize_per_tile * rows),
+        squeeze=False,
+    )
+    for ax in axes.flat[n:]:
+        ax.axis("off")
+    for i, (ax, img_id) in enumerate(zip(axes.flat, ids)):
+        ax.imshow(load_rgb(data_dir, split, img_id))
+        ax.set_title(titles[i] if titles is not None else img_id, fontsize=9)
+        ax.axis("off")
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=13, y=1.01)
+    plt.tight_layout()
+    plt.show()
+
+
+def show_samples_per_class(
+    data_dir: Path,
+    train_df: pd.DataFrame,
+    num_classes: int = 10,
+    samples_per_class: int = 3,
+    rng: np.random.Generator | None = None,
+    split: str = "train",
+    suptitle: str = "Random Training Samples per Class",
+) -> None:
+    """Display a `(samples_per_class x num_classes)` grid of random images per class."""
+    generator = rng if rng is not None else np.random.default_rng(42)
+    fig, axes = plt.subplots(
+        samples_per_class,
+        num_classes,
+        figsize=(2.0 * num_classes, 2.2 * samples_per_class),
+        squeeze=False,
+    )
+    for k in range(num_classes):
+        class_ids = train_df.loc[train_df["label"] == k, "id"].to_numpy()
+        chosen = generator.choice(class_ids, size=min(samples_per_class, len(class_ids)), replace=False)
+        for row, img_id in enumerate(chosen):
+            ax = axes[row, k]
+            ax.imshow(load_rgb(data_dir, split, img_id))
+            ax.axis("off")
+            if row == 0:
+                ax.set_title(f"Class {k}\n(n={len(class_ids)})", fontsize=10)
+        for row in range(len(chosen), samples_per_class):
+            axes[row, k].axis("off")
+
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=14, y=1.02)
+    plt.tight_layout()
+    plt.show()
+
+
+def _inspect_one(item: tuple[Path, str, str, int | None]) -> dict:
+    """Decode one image from memory (single disk read) and compute file + RGB statistics."""
+    data_dir, split, img_id, label = item
+    path = image_path(data_dir, split, img_id)
+    raw_bytes = path.read_bytes()
+    rec: dict = {
+        "id": img_id,
+        "file_bytes": len(raw_bytes),
+        "md5": hashlib.md5(raw_bytes).hexdigest(),
+        "readable": True,
+    }
+    if label is not None:
+        rec["label"] = int(label)
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            rec["width"], rec["height"] = im.size
+            rec["mode"] = im.mode
+            arr = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
+
+        ch_mean = arr.mean(axis=(0, 1))
+        ch_std = arr.std(axis=(0, 1))
+        rec.update(
+            {
+                "mean_r": float(ch_mean[0]),
+                "mean_g": float(ch_mean[1]),
+                "mean_b": float(ch_mean[2]),
+                "std_r": float(ch_std[0]),
+                "std_g": float(ch_std[1]),
+                "std_b": float(ch_std[2]),
+                "brightness": float(arr.mean()),
+                "contrast": float(arr.std()),
+                "min_val": float(arr.min()),
+                "max_val": float(arr.max()),
+                "zero_frac": float((arr == 0.0).mean()),
+                "sat_frac": float((arr == 1.0).mean()),
+                "color_spread": float(ch_mean.max() - ch_mean.min()),
+                "r_minus_b": float(ch_mean[0] - ch_mean[2]),
+            }
+        )
+    except Exception as exc:
+        rec["readable"] = False
+        rec["error"] = str(exc)
+
+    return rec
+
+
+def compute_image_stats(
+    data_dir: Path,
+    df: pd.DataFrame,
+    split: str,
+    max_samples: int | None = None,
+    seed: int = 42,
+    max_workers: int | None = None,
+) -> pd.DataFrame:
+    """Extract file metadata, MD5 hash, and per-image RGB statistics in parallel."""
+    work_df = (
+        df
+        if (max_samples is None or max_samples >= len(df))
+        else df.sample(max_samples, random_state=seed)
+    )
+    has_label = "label" in work_df.columns
+    items = [
+        (data_dir, split, row.id, row.label if has_label else None)
+        for row in work_df.itertuples(index=False)
+    ]
+    workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        records = list(pool.map(_inspect_one, items))
+    return pd.DataFrame(records)
+
+
+def compute_dataset_rgb_stats(stats_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact dataset-wide RGB mean and std from per-image `stats_df`."""
+    mean_rgb = stats_df[["mean_r", "mean_g", "mean_b"]].mean().to_numpy()
+    std_rgb = np.sqrt(
+        stats_df[["std_r", "std_g", "std_b"]].pow(2).mean().to_numpy()
+        + stats_df[["mean_r", "mean_g", "mean_b"]].var(ddof=0).to_numpy()
+    )
+    return mean_rgb, std_rgb
+
+
+def compute_spatial_moments(
+    data_dir: Path,
+    train_df: pd.DataFrame,
+    num_classes: int = 10,
+    image_size: int = 256,
+    split: str = "train",
+    max_workers: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Stream training images to compute global mean/std and per-class mean images."""
+    global_sum = np.zeros((image_size, image_size, 3), dtype=np.float64)
+    global_sq = np.zeros((image_size, image_size, 3), dtype=np.float64)
+    class_sum = np.zeros((num_classes, image_size, image_size, 3), dtype=np.float64)
+    class_cnt = np.zeros(num_classes, dtype=np.int64)
+
+    workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for label, img in pool.map(
+            lambda r: (int(r.label), load_rgb(data_dir, split, r.id).astype(np.float64) / 255.0),
+            train_df.itertuples(index=False),
+        ):
+            global_sum += img
+            global_sq += img * img
+            class_sum[label] += img
+            class_cnt[label] += 1
+
+    global_mean = global_sum / len(train_df)
+    global_std = np.sqrt(np.maximum(global_sq / len(train_df) - global_mean**2, 0.0))
+    class_means = class_sum / np.maximum(class_cnt[:, None, None, None], 1)
+    return global_mean, global_std, class_means, class_cnt
+
+
+def _phash_one(item: tuple[Path, str, str, int, int]) -> np.ndarray:
+    """Compute a 2D-DCT perceptual hash bit vector for one image."""
+    data_dir, split, img_id, hash_size, highfreq_factor = item
+    img_size = hash_size * highfreq_factor
+    with Image.open(image_path(data_dir, split, img_id)) as im:
+        gray = im.convert("L").resize((img_size, img_size), Image.Resampling.LANCZOS)
+        pixels = np.asarray(gray, dtype=np.float32)
+    dct_low = dctn(pixels, type=2)[:hash_size, :hash_size]
+    median = float(np.median(dct_low))
+    return (dct_low > median).astype(np.uint8).ravel()
+
+
+def compute_phash_bits(
+    data_dir: Path,
+    df: pd.DataFrame,
+    split: str,
+    hash_size: int = 8,
+    highfreq_factor: int = 4,
+    max_workers: int | None = None,
+) -> np.ndarray:
+    """Compute `(N, hash_size**2)` uint8 DCT perceptual hash bit vectors in parallel."""
+    items = [
+        (data_dir, split, row.id, hash_size, highfreq_factor)
+        for row in df.itertuples(index=False)
+    ]
+    workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        bits = list(pool.map(_phash_one, items))
+    return np.vstack(bits) if bits else np.empty((0, hash_size * hash_size), dtype=np.uint8)
+
+
+def find_phash_near_duplicates(
+    bits_a: np.ndarray,
+    ids_a: Sequence[str],
+    max_hamming: int = 8,
+    labels_a: Sequence[int] | None = None,
+    bits_b: np.ndarray | None = None,
+    ids_b: Sequence[str] | None = None,
+) -> pd.DataFrame:
+    """Find image pairs whose pHash Hamming distance is `<= max_hamming`.
+
+    If `bits_b` is `None`, searches unique pairs within `bits_a` (`i < j`).
+    Otherwise searches cross-split pairs between `bits_a` and `bits_b`.
+    """
+    n_bits = bits_a.shape[1]
+    signed_a = 2.0 * bits_a.astype(np.float32) - 1.0
+    if bits_b is None:
+        dists = np.rint((n_bits - signed_a @ signed_a.T) * 0.5).astype(np.int16)
+        rows, cols = np.where(np.triu(dists <= max_hamming, k=1))
+        data: dict = {
+            "id_1": [ids_a[i] for i in rows],
+            "id_2": [ids_a[j] for j in cols],
+            "hamming": dists[rows, cols].astype(int),
+        }
+        if labels_a is not None:
+            l1 = [int(labels_a[i]) for i in rows]
+            l2 = [int(labels_a[j]) for j in cols]
+            data["label_1"] = l1
+            data["label_2"] = l2
+            data["same_label"] = [a == b for a, b in zip(l1, l2)]
+        return pd.DataFrame(data).sort_values("hamming", kind="mergesort").reset_index(drop=True)
+
+    if ids_b is None:
+        raise ValueError("`ids_b` must be provided when `bits_b` is not None.")
+    signed_b = 2.0 * bits_b.astype(np.float32) - 1.0
+    dists = np.rint((n_bits - signed_a @ signed_b.T) * 0.5).astype(np.int16)
+    rows, cols = np.where(dists <= max_hamming)
+    data = {
+        "train_id": [ids_a[i] for i in rows],
+        "test_id": [ids_b[j] for j in cols],
+        "hamming": dists[rows, cols].astype(int),
+    }
+    if labels_a is not None:
+        data["train_label"] = [int(labels_a[i]) for i in rows]
+    return pd.DataFrame(data).sort_values("hamming", kind="mergesort").reset_index(drop=True)
+
+
+def extract_efficientnet_embeddings(
+    data_dir: Path,
+    ids: Sequence[str],
+    split: str = "train",
+    image_size: int = 224,
+    batch_size: int = 64,
+    device: str | None = None,
+    cache_path: Path | None = None,
+    force_recompute: bool = False,
+) -> tuple[np.ndarray, list[str]]:
+    """Extract L2-normalized 1,280-d EfficientNet-B0 GAP embeddings (with optional `.npz` cache)."""
+    id_list = [str(i) for i in ids]
+
+    # Reuse cached embeddings when present and aligned with the requested ID order
+    if cache_path is not None and cache_path.is_file() and not force_recompute:
+        with np.load(cache_path, allow_pickle=False) as cached:
+            cached_ids = cached["ids"].astype(str).tolist()
+            if cached_ids == id_list:
+                return cached["embeddings"].astype(np.float32), cached_ids
+
+    import torch
+    import torch.nn.functional as F
+    import torchvision
+    from torch.utils.data import DataLoader, Dataset
+    from torchvision import transforms
+
+    torch_device = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+
+    transform = transforms.Compose(
+        [
+            transforms.Resize((image_size, image_size)),
+            transforms.ToTensor(),
+            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+        ]
+    )
+
+    class _ImageIdDataset(Dataset):
+        def __init__(self, sample_ids: list[str]) -> None:
+            self.sample_ids = sample_ids
+
+        def __len__(self) -> int:
+            return len(self.sample_ids)
+
+        def __getitem__(self, idx: int):
+            img_id = self.sample_ids[idx]
+            with Image.open(image_path(data_dir, split, img_id)) as im:
+                tensor = transform(im.convert("RGB"))
+            return tensor, img_id
+
+    loader = DataLoader(
+        _ImageIdDataset(id_list),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=(torch_device.type == "cuda"),
+    )
+
+    # General-purpose pretrained EfficientNet-B0 with classifier head removed (1,280-d GAP vector)
+    weights = torchvision.models.EfficientNet_B0_Weights.IMAGENET1K_V1
+    model = torchvision.models.efficientnet_b0(weights=weights)
+    model.classifier = torch.nn.Identity()
+    model.requires_grad_(False)
+    model = model.to(torch_device).eval()
+
+    embeddings: list[np.ndarray] = []
+    extracted_ids: list[str] = []
+    with torch.inference_mode():
+        for images, batch_ids in loader:
+            features = model(images.to(torch_device))
+            # L2-normalize so dot product directly equals cosine similarity
+            features = F.normalize(features, p=2, dim=1)
+            embeddings.append(features.cpu().numpy())
+            extracted_ids.extend(batch_ids)
+
+    matrix = np.concatenate(embeddings, axis=0).astype(np.float32)
+    assert matrix.shape == (len(id_list), 1280), f"Unexpected embedding shape: {matrix.shape}"
+    assert extracted_ids == id_list, "Extracted ID order does not match input IDs."
+    assert np.isfinite(matrix).all(), "Non-finite values detected in embeddings."
+    assert np.allclose(np.linalg.norm(matrix, axis=1), 1.0, atol=1e-5), "Embeddings are not unit-normalized."
+
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(cache_path, ids=np.asarray(extracted_ids, dtype=str), embeddings=matrix)
+
+    return matrix, extracted_ids
+
+
+def compute_cosine_similarity_candidates(
+    embeddings: np.ndarray,
+    image_ids: Sequence[str],
+    top_k: int = 5,
+) -> tuple[np.ndarray, pd.DataFrame]:
+    """Compute pairwise cosine similarities and return unique top-k neighbor candidate pairs."""
+    ids = np.asarray(image_ids, dtype=str)
+    # Embeddings are unit-normalized, so the Gram matrix gives pairwise cosine similarities
+    similarity_matrix = np.clip(embeddings @ embeddings.T, -1.0, 1.0)
+    np.fill_diagonal(similarity_matrix, -np.inf)
+
+    pairs: list[tuple[str, str, float]] = []
+    for i in range(len(ids)):
+        nearest = np.argsort(-similarity_matrix[i], kind="stable")[:top_k]
+        for j in nearest:
+            id_a, id_b = (ids[i], ids[j]) if ids[i] < ids[j] else (ids[j], ids[i])
+            pairs.append((str(id_a), str(id_b), float(similarity_matrix[i, j])))
+
+    cosine_pairs = (
+        pd.DataFrame(pairs, columns=["id_a", "id_b", "cosine"])
+        .sort_values("cosine", ascending=False, kind="mergesort")
+        .drop_duplicates(subset=["id_a", "id_b"])
+        .reset_index(drop=True)
+    )
+    assert (cosine_pairs["id_a"] != cosine_pairs["id_b"]).all()
+    assert not cosine_pairs.duplicated(["id_a", "id_b"]).any()
+    return similarity_matrix, cosine_pairs
+
+
+def show_nearest_neighbors(
+    data_dir: Path,
+    query_idx: int,
+    image_ids: Sequence[str],
+    labels_lookup: dict[str, int] | pd.Series,
+    similarity_matrix: np.ndarray,
+    top_k: int = 5,
+    split: str = "train",
+    suptitle: str = "Cosine Similarity — Image Retrieval",
+) -> None:
+    """Plot a query image alongside its `top_k` most similar neighbors by cosine similarity."""
+    neighbors = np.argsort(-similarity_matrix[query_idx], kind="stable")[:top_k]
+    fig, axes = plt.subplots(1, top_k + 1, figsize=(3.0 * (top_k + 1), 3.8))
+    for ax, idx in zip(axes, [query_idx, *neighbors.tolist()]):
+        img_id = str(image_ids[idx])
+        label = int(labels_lookup[img_id])
+        ax.imshow(load_rgb(data_dir, split, img_id))
+        if idx == query_idx:
+            ax.set_title(f"Query Image\n{img_id}\nLabel: {label}", color="#d64541", fontsize=10)
+        else:
+            ax.set_title(
+                f"{img_id}\nLabel: {label}\nCosine: {similarity_matrix[query_idx, idx]:.4f}",
+                fontsize=10,
+            )
+        ax.axis("off")
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=13, y=1.02)
+    plt.tight_layout()
+    plt.show()
+
+
+def _prepare_gray_small(item: tuple[Path, str, str, int]) -> np.ndarray:
+    """Convert one image to grayscale, apply mild Gaussian smoothing, and downsample for correlation."""
+    data_dir, split, img_id, corr_size = item
+    with Image.open(image_path(data_dir, split, img_id)) as im:
+        gray = np.asarray(im.convert("L"), dtype=np.float32)
+    smoothed = gaussian_filter(gray, sigma=0.8)
+    resized = Image.fromarray(smoothed).resize((corr_size, corr_size), Image.Resampling.BOX)
+    return np.asarray(resized, dtype=np.float32)
+
+
+def verify_duplicate_candidates(
+    data_dir: Path,
+    phash_pairs: pd.DataFrame,
+    cosine_pairs: pd.DataFrame,
+    image_ids: Sequence[str],
+    similarity_matrix: np.ndarray,
+    phash_bits: np.ndarray,
+    split: str = "train",
+    corr_size: int = 64,
+    batch_size: int = 512,
+    device: str | None = None,
+    max_workers: int | None = None,
+) -> pd.DataFrame:
+    """Merge pHash and cosine candidate pairs and score each via D4-invariant Pearson pixel correlation."""
+    import torch
+    import torch.nn.functional as F
+
+    # Normalize pair column names (`id_1`/`id_2` or `id_a`/`id_b`) and canonicalize ID ordering
+    def _canonical_pairs(df: pd.DataFrame) -> pd.DataFrame:
+        cols = ["id_a", "id_b"] if {"id_a", "id_b"}.issubset(df.columns) else ["id_1", "id_2"]
+        if len(df) == 0:
+            return pd.DataFrame(columns=["id_a", "id_b"])
+        arr = np.sort(df[cols].astype(str).to_numpy(), axis=1)
+        return pd.DataFrame(arr, columns=["id_a", "id_b"]).drop_duplicates()
+
+    p_df = _canonical_pairs(phash_pairs)
+    c_df = _canonical_pairs(cosine_pairs)
+
+    candidate_pairs = p_df.merge(c_df, on=["id_a", "id_b"], how="outer", indicator=True)
+    candidate_pairs["from_phash"] = candidate_pairs["_merge"] != "right_only"
+    candidate_pairs["from_cosine"] = candidate_pairs["_merge"] != "left_only"
+    candidate_pairs.drop(columns="_merge", inplace=True)
+
+    # Map IDs to integer indices for fast matrix lookups
+    id_list = [str(i) for i in image_ids]
+    id_to_idx = {img_id: idx for idx, img_id in enumerate(id_list)}
+    idx_a = candidate_pairs["id_a"].map(id_to_idx).to_numpy()
+    idx_b = candidate_pairs["id_b"].map(id_to_idx).to_numpy()
+
+    candidate_pairs["cosine"] = similarity_matrix[idx_a, idx_b]
+    candidate_pairs["phash_dist"] = (phash_bits[idx_a] != phash_bits[idx_b]).sum(axis=1).astype(int)
+
+    # Prepare smoothed 64x64 grayscale tensors in parallel
+    workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
+    items = [(data_dir, split, img_id, corr_size) for img_id in id_list]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        small_images = np.stack(list(pool.map(_prepare_gray_small, items)))
+
+    torch_device = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+
+    # Zero-mean and L2-normalize each image so the inner product equals Pearson correlation
+    pixel_tensor = torch.from_numpy(small_images).to(torch_device).flatten(start_dim=1)
+    pixel_tensor = pixel_tensor - pixel_tensor.mean(dim=1, keepdim=True)
+    valid_images = pixel_tensor.norm(dim=1) > 1e-6
+    pixel_tensor = F.normalize(pixel_tensor, p=2, dim=1).reshape(-1, corr_size, corr_size)
+
+    def _apply_d4(images: torch.Tensor, t: int) -> torch.Tensor:
+        # t = 0..3: rotations by t * 90 deg; t = 4..7: same rotations after horizontal flip
+        if t >= 4:
+            images = torch.flip(images, dims=(-1,))
+        return torch.rot90(images, k=t % 4, dims=(-2, -1))
+
+    # Evaluate all 8 D4 orientations per candidate pair and keep the highest correlation
+    idx_a_t = torch.tensor(idx_a, dtype=torch.long, device=torch_device)
+    idx_b_t = torch.tensor(idx_b, dtype=torch.long, device=torch_device)
+    correlations: list[float] = []
+    best_transforms: list[int] = []
+    with torch.inference_mode():
+        for start in range(0, len(candidate_pairs), batch_size):
+            end = start + batch_size
+            a = pixel_tensor[idx_a_t[start:end]]
+            b = pixel_tensor[idx_b_t[start:end]]
+            scores = torch.stack([(a * _apply_d4(b, t)).sum(dim=(-2, -1)) for t in range(8)], dim=1)
+            best_scores, best_d4 = scores.max(dim=1)
+
+            both_valid = valid_images[idx_a_t[start:end]] & valid_images[idx_b_t[start:end]]
+            best_scores[~both_valid] = torch.nan
+
+            correlations.extend(best_scores.cpu().tolist())
+            best_transforms.extend(best_d4.cpu().tolist())
+
+    candidate_pairs["pix_corr"] = np.clip(correlations, -1.0, 1.0)
+    candidate_pairs["best_d4"] = best_transforms
+    return candidate_pairs.sort_values("pix_corr", ascending=False, kind="mergesort").reset_index(drop=True)
+
+
+def build_duplicate_groups(
+    train_df: pd.DataFrame,
+    duplicate_pairs: pd.DataFrame,
+    exact_hash_df: pd.DataFrame | None = None,
+    hash_col: str = "md5",
+) -> tuple[pd.Series, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Group verified duplicate images via Union-Find and detect label-conflicting groups."""
+    parent: dict[str, str] = {str(img_id): str(img_id) for img_id in train_df["id"]}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: str, b: str) -> None:
+        root_a, root_b = _find(a), _find(b)
+        if root_a != root_b:
+            # Canonical group ID is the lexicographically smallest image ID in the group
+            parent[max(root_a, root_b)] = min(root_a, root_b)
+
+    # Union exact duplicates first if a hash table is supplied
+    if exact_hash_df is not None and hash_col in exact_hash_df.columns:
+        for _, grp in exact_hash_df.dropna(subset=[hash_col]).groupby(hash_col):
+            grp_ids = grp["id"].astype(str).tolist()
+            for img_id in grp_ids[1:]:
+                _union(grp_ids[0], img_id)
+
+    # Union all verified near-duplicate pairs
+    for pair in duplicate_pairs.itertuples(index=False):
+        _union(str(pair.id_a), str(pair.id_b))
+
+    grouped = train_df[["id", "label"]].copy()
+    grouped["group_id"] = grouped["id"].astype(str).map(_find)
+    group_map = grouped.set_index("id")["group_id"]
+
+    # Sanity check: every verified duplicate pair must belong to the same group
+    if len(duplicate_pairs) > 0:
+        assert (duplicate_pairs["id_a"].map(group_map) == duplicate_pairs["id_b"].map(group_map)).all()
+
+    group_summary = (
+        grouped.groupby("group_id")
+        .agg(
+            n_images=("id", "size"),
+            n_labels=("label", "nunique"),
+            labels=("label", lambda s: sorted(s.unique().tolist())),
+            image_ids=("id", list),
+        )
+        .reset_index()
+    )
+    duplicate_groups = group_summary[group_summary["n_images"] > 1].copy().reset_index(drop=True)
+    conflicting_groups = duplicate_groups[duplicate_groups["n_labels"] > 1].copy().reset_index(drop=True)
+    return group_map, group_summary, duplicate_groups, conflicting_groups
+
+
+def cluster_embeddings_kmeans(
+    embeddings: np.ndarray,
+    image_ids: Sequence[str],
+    n_clusters: int = 3,
+    seed: int = 42,
+    n_init: int = 10,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run unsupervised K-Means clustering on image embeddings and return cluster assignments and summary."""
+    kmeans = KMeans(n_clusters=n_clusters, random_state=seed, n_init=n_init)
+    cluster_labels = kmeans.fit_predict(embeddings)
+    clusters_df = pd.DataFrame({"id": [str(i) for i in image_ids], "cluster": cluster_labels.astype(int)})
+
+    counts = clusters_df["cluster"].value_counts().sort_index()
+    summary_df = pd.DataFrame(
+        {
+            "count": counts,
+            "percentage": (counts / len(clusters_df) * 100.0).round(2),
+        }
+    )
+    summary_df.index.name = "cluster"
+    return clusters_df, summary_df
+
+
+def show_cluster_samples(
+    data_dir: Path,
+    clusters_df: pd.DataFrame,
+    split: str = "train",
+    samples_per_cluster: int = 32,
+    cols: int = 8,
+    seed: int = 42,
+) -> None:
+    """Plot a grid of random representative images for each cluster for visual inspection."""
+    for cluster_id in sorted(clusters_df["cluster"].unique().tolist()):
+        cluster_images = clusters_df[clusters_df["cluster"] == cluster_id]
+        n_draw = min(samples_per_cluster, len(cluster_images))
+        sampled = cluster_images.sample(n=n_draw, random_state=seed)
+        show_image_grid(
+            data_dir,
+            sampled["id"].tolist(),
+            split=split,
+            cols=cols,
+            figsize_per_tile=2.25,
+            suptitle=f"Cluster {cluster_id} — {len(cluster_images)} Images (showing {n_draw})",
+        )
+
+
+def create_stratified_group_folds(
+    train_manifest: pd.DataFrame,
+    train_stats: pd.DataFrame,
+    alien_ids: Sequence[str],
+    n_splits: int = 5,
+    num_classes: int = 10,
+    image_size: int = 256,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Exclude invalid/alien/exact-duplicate images and assign leakage-free StratifiedGroupKFold splits."""
+    # 1. Exclude structurally invalid images first
+    invalid_mask = (
+        (~train_stats["readable"])
+        | (train_stats["width"] != image_size)
+        | (train_stats["height"] != image_size)
+        | (train_stats["mode"] != "RGB")
+    )
+    exclusions: list[dict[str, str]] = [
+        {"id": str(img_id), "reason": "invalid_image"}
+        for img_id in train_stats.loc[invalid_mask, "id"]
+    ]
+    already_out = {e["id"] for e in exclusions}
+
+    # 2. Exclude K-Means-identified alien intruders
+    alien_set = {str(i) for i in alien_ids}
+    exclusions.extend(
+        {"id": img_id, "reason": "alien_intruder"}
+        for img_id in sorted(alien_set)
+        if img_id not in already_out
+    )
+    excluded_ids = {e["id"] for e in exclusions}
+
+    # Merge exact MD5 hashes onto the retained manifest
+    ref = train_manifest[~train_manifest["id"].isin(excluded_ids)].merge(
+        train_stats[["id", "md5"]], on="id", how="left", validate="one_to_one"
+    )
+    assert ref["md5"].notna().all(), "Missing MD5 hashes on retained training images."
+
+    # 3. Handle exact duplicates: conflicting labels -> drop group; same label -> keep first ID
+    for _, grp in ref.groupby("md5"):
+        if len(grp) == 1:
+            continue
+        grp_ids = sorted(grp["id"].astype(str).tolist())
+        if grp["label"].nunique() > 1:
+            exclusions.extend({"id": i, "reason": "exact_duplicate_label_conflict"} for i in grp_ids)
+        else:
+            exclusions.extend({"id": i, "reason": "redundant_exact_duplicate"} for i in grp_ids[1:])
+
+    global_exclusions = pd.DataFrame(exclusions, columns=["id", "reason"])
+    reference_manifest = (
+        ref[~ref["id"].isin(global_exclusions["id"])]
+        .sort_values("id")
+        .reset_index(drop=True)
+    )
+
+    assert reference_manifest["id"].is_unique
+    assert not reference_manifest["id"].isin(alien_set).any()
+    assert reference_manifest["label"].nunique() == num_classes
+    assert len(reference_manifest) + len(global_exclusions) == len(train_stats)
+
+    # 4. Build stratified group folds keeping every duplicate group strictly in a single fold
+    folds_df = reference_manifest[["id", "label", "group_id"]].copy()
+    folds_df["fold"] = -1
+
+    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    for fold, (train_idx, val_idx) in enumerate(
+        sgkf.split(X=folds_df, y=folds_df["label"], groups=folds_df["group_id"])
+    ):
+        folds_df.loc[val_idx, "fold"] = fold
+        train_part, val_part = folds_df.iloc[train_idx], folds_df.iloc[val_idx]
+        # Verify zero group leakage and full class representation in both splits
+        assert set(train_part["group_id"]).isdisjoint(set(val_part["group_id"]))
+        assert train_part["label"].nunique() == num_classes
+        assert val_part["label"].nunique() == num_classes
+
+    assert folds_df["id"].is_unique
+    assert folds_df["fold"].isin(range(n_splits)).all()
+    assert (folds_df.groupby("group_id")["fold"].nunique() == 1).all()
+    assert set(folds_df["id"]).isdisjoint(alien_set)
+
+    fold_distribution = pd.crosstab(folds_df["label"], folds_df["fold"])
+    fold_distribution["Total"] = fold_distribution.sum(axis=1)
+    return folds_df, global_exclusions, fold_distribution
+
+
+def plot_fold_distribution(
+    fold_distribution: pd.DataFrame,
+    title: str = "Class Distribution Across Folds",
+) -> None:
+    """Plot an annotated heatmap of sample counts per class across CV folds."""
+    data = fold_distribution.drop(columns="Total", errors="ignore")
+    values = data.to_numpy()
+
+    fig, ax = plt.subplots(figsize=(8.5, 6.0))
+    im = ax.imshow(values, cmap="Blues", aspect="auto")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Images")
+
+    ax.set_xticks(range(data.shape[1]), [f"Fold {c}" for c in data.columns])
+    ax.set_yticks(range(data.shape[0]), [f"Class {r}" for r in data.index])
+    ax.set(title=title, xlabel="Fold", ylabel="Class")
+    ax.grid(False)
+
+    threshold = values.max() * 0.55 if values.size else 0.0
+    for i in range(values.shape[0]):
+        for j in range(values.shape[1]):
+            color = "white" if values[i, j] >= threshold else "#1a1a1a"
+            ax.text(j, i, str(int(values[i, j])), ha="center", va="center", color=color, fontsize=10)
+
+    plt.tight_layout()
+    plt.show()
+
+
+def _noise_est_one(item: tuple[Path, str, str, float]) -> dict[str, str | float]:
+    """Estimate high-frequency noise as the std of the Gaussian high-pass residual on grayscale pixels."""
+    data_dir, split, img_id, sigma = item
+    with Image.open(image_path(data_dir, split, img_id)) as im:
+        gray = np.asarray(im.convert("L"), dtype=np.float32)
+    residual = gray - gaussian_filter(gray, sigma=sigma)
+    return {"id": img_id, "noise_est": float(residual.std())}
+
+
+def compute_noise_estimates(
+    data_dir: Path,
+    ids: Sequence[str],
+    split: str = "train",
+    sigma: float = 0.8,
+    max_workers: int | None = None,
+) -> pd.DataFrame:
+    """Compute high-pass residual noise estimates in parallel for a sequence of image IDs."""
+    items = [(data_dir, split, str(img_id), sigma) for img_id in ids]
+    workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        records = list(pool.map(_noise_est_one, items))
+    return pd.DataFrame(records)
+
+
+def build_cleaning_decisions(
+    folds_df: pd.DataFrame,
+    global_exclusions: pd.DataFrame,
+    photometric_df: pd.DataFrame,
+    n_folds: int = 5,
+    noise_quantile: float = 0.95,
+    brightness_quantile: float = 0.95,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Compute fold-specific train-only cleaning thresholds and flags while keeping validation folds fixed."""
+    quality_records: list[dict] = [
+        {
+            "id": str(r.id),
+            "issue": str(r.reason),
+            "decision": "exclude",
+            "scope": "global",
+            "fold": None,
+        }
+        for r in global_exclusions.itertuples(index=False)
+    ]
+    threshold_records: list[dict] = []
+    summary_records: list[dict] = []
+
+    cleaning_df = folds_df.merge(
+        photometric_df[["id", "brightness", "noise_est"]],
+        on="id",
+        how="left",
+        validate="one_to_one",
+    )
+    assert cleaning_df[["brightness", "noise_est"]].notna().all().all(), (
+        "Missing brightness or noise_est values in cleaning_df."
+    )
+
+    for fold in range(n_folds):
+        # Compute thresholds strictly on the training split of this fold so validation never leaks
+        fold_train = cleaning_df[cleaning_df["fold"] != fold].copy()
+
+        noise_thr = float(fold_train["noise_est"].quantile(noise_quantile))
+        bright_thr = float(fold_train["brightness"].quantile(brightness_quantile))
+        high_noise = fold_train[fold_train["noise_est"] > noise_thr]
+        high_brightness = fold_train[fold_train["brightness"] > bright_thr]
+
+        # Flag duplicate groups within this training fold that carry conflicting class labels
+        labels_per_group = fold_train.groupby("group_id")["label"].nunique()
+        conflict_group_ids = labels_per_group[labels_per_group > 1].index
+        label_conflicts = fold_train[fold_train["group_id"].isin(conflict_group_ids)]
+
+        flags = {
+            "high_noise": high_noise,
+            "high_brightness": high_brightness,
+            "label_conflict": label_conflicts,
+        }
+        for issue, subset in flags.items():
+            for img_id in subset["id"]:
+                quality_records.append(
+                    {
+                        "id": str(img_id),
+                        "issue": issue,
+                        "decision": "flag",
+                        "scope": "train_only",
+                        "fold": fold,
+                    }
+                )
+
+        flagged_ids = set(high_noise["id"]) | set(high_brightness["id"]) | set(label_conflicts["id"])
+        threshold_records.append(
+            {
+                "fold": fold,
+                "noise_threshold": noise_thr,
+                "brightness_threshold": bright_thr,
+            }
+        )
+        summary_records.append(
+            {
+                "fold": fold,
+                "train_images": len(fold_train),
+                "high_noise": len(high_noise),
+                "high_brightness": len(high_brightness),
+                "label_conflict": len(label_conflicts),
+                "total_flagged": len(flagged_ids),
+                "remaining_if_all_removed": len(fold_train) - len(flagged_ids),
+            }
+        )
+
+    data_quality = pd.DataFrame(quality_records)
+    data_quality["fold"] = data_quality["fold"].astype("Int64")
+    cleaning_thresholds = pd.DataFrame(threshold_records)
+    cleaning_summary = pd.DataFrame(summary_records)
+
+    # Guardrail: a validation image must never carry a train_only flag for its own fold
+    for fold in range(n_folds):
+        val_ids = set(folds_df.loc[folds_df["fold"] == fold, "id"])
+        fold_flags = set(
+            data_quality.loc[
+                (data_quality["scope"] == "train_only") & (data_quality["fold"] == fold), "id"
+            ]
+        )
+        assert val_ids.isdisjoint(fold_flags), f"Validation leakage detected in fold {fold}."
+
+    return data_quality, cleaning_thresholds, cleaning_summary
+
+
+def export_cleaned_dataset(
+    metadata_dir: Path,
+    train_manifest: pd.DataFrame,
+    test_df: pd.DataFrame,
+    image_stats_df: pd.DataFrame,
+    candidate_pairs: pd.DataFrame,
+    duplicate_pairs: pd.DataFrame,
+    duplicate_groups: pd.DataFrame,
+    conflicting_groups: pd.DataFrame,
+    global_exclusions: pd.DataFrame,
+    folds_df: pd.DataFrame,
+    data_quality: pd.DataFrame,
+    cleaning_thresholds: pd.DataFrame,
+    cleaning_summary: pd.DataFrame,
+    alien_ids: Sequence[str],
+    config_params: dict,
+) -> tuple[dict, dict]:
+    """Validate final cleaning & fold invariants, export CSV tables, and write version/summary JSONs."""
+    out_dir = Path(metadata_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    n_folds = int(config_params["n_folds"])
+    alien_set = {str(i) for i in alien_ids}
+
+    # Final uniqueness and partition integrity checks
+    assert train_manifest["id"].is_unique
+    assert test_df["id"].is_unique
+    assert folds_df["id"].is_unique
+    assert global_exclusions["id"].is_unique
+
+    original_ids = set(train_manifest["id"])
+    reference_ids = set(folds_df["id"])
+    excluded_ids = set(global_exclusions["id"])
+    assert reference_ids.isdisjoint(excluded_ids)
+    assert reference_ids | excluded_ids == original_ids
+    assert alien_set.issubset(excluded_ids)
+    assert reference_ids.isdisjoint(alien_set)
+
+    assert folds_df["fold"].isin(range(n_folds)).all()
+    assert (folds_df.groupby("group_id")["fold"].nunique() == 1).all()
+
+    # Verify every fold's train_only flags lie strictly inside that fold's training split
+    for fold in range(n_folds):
+        train_ids = set(folds_df.loc[folds_df["fold"] != fold, "id"])
+        val_ids = set(folds_df.loc[folds_df["fold"] == fold, "id"])
+        fold_flags = set(
+            data_quality.loc[
+                (data_quality["scope"] == "train_only") & (data_quality["fold"] == fold), "id"
+            ]
+        )
+        assert train_ids.isdisjoint(val_ids)
+        assert fold_flags.issubset(train_ids)
+
+    # Enrich manifest and test index with relative paths and export status flags
+    final_train_manifest = train_manifest.copy()
+    final_train_manifest["relative_path"] = "train/" + final_train_manifest["id"].astype(str) + ".png"
+    final_train_manifest["global_excluded"] = final_train_manifest["id"].isin(excluded_ids)
+
+    test_index = test_df[["id"]].copy()
+    test_index["relative_path"] = "test/" + test_index["id"].astype(str) + ".png"
+
+    final_duplicate_pairs = duplicate_pairs.copy()
+    final_duplicate_pairs["status"] = "grouped_candidate"
+
+    output_tables: dict[str, pd.DataFrame] = {
+        "train_manifest.csv": final_train_manifest,
+        "test_index.csv": test_index,
+        "image_stats.csv": image_stats_df,
+        "duplicate_pairs.csv": final_duplicate_pairs,
+        "duplicate_groups.csv": duplicate_groups,
+        "global_exclusions.csv": global_exclusions,
+        "folds.csv": folds_df,
+        "data_quality.csv": data_quality,
+        "cleaning_thresholds.csv": cleaning_thresholds,
+        "cleaning_summary.csv": cleaning_summary,
+    }
+    for filename, table in output_tables.items():
+        table.to_csv(out_dir / filename, index=False)
+
+    # Record pipeline settings and SHA-256 digests of every exported CSV table
+    data_config = dict(config_params)
+    data_config["metadata_hashes"] = {
+        filename: hashlib.sha256((out_dir / filename).read_bytes()).hexdigest()
+        for filename in output_tables
+    }
+    (out_dir / "data_version.json").write_text(json.dumps(data_config, indent=4) + "\n", encoding="utf-8")
+
+    eda_summary = {
+        "original_train_images": len(final_train_manifest),
+        "test_images": len(test_index),
+        "alien_images": len(alien_set),
+        "global_exclusions": len(global_exclusions),
+        "reference_images": len(folds_df),
+        "duplicate_candidate_pairs": len(candidate_pairs),
+        "selected_duplicate_pairs": len(final_duplicate_pairs),
+        "duplicate_groups": len(duplicate_groups),
+        "conflicting_groups": len(conflicting_groups),
+        "fold_sizes": {
+            str(fold): int(n) for fold, n in folds_df["fold"].value_counts().sort_index().items()
+        },
+        "class_counts": {
+            str(label): int(n) for label, n in folds_df["label"].value_counts().sort_index().items()
+        },
+    }
+    (out_dir / "eda_summary.json").write_text(json.dumps(eda_summary, indent=4) + "\n", encoding="utf-8")
+    return data_config, eda_summary
