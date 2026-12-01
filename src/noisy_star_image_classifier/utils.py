@@ -20,6 +20,7 @@ import pandas as pd
 from PIL import Image
 from scipy.fft import dctn
 from scipy.ndimage import gaussian_filter
+from sklearn.cluster import KMeans
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
 
 PALETTE: list[str] = [
@@ -669,3 +670,49 @@ def build_duplicate_groups(
     duplicate_groups = group_summary[group_summary["n_images"] > 1].copy().reset_index(drop=True)
     conflicting_groups = duplicate_groups[duplicate_groups["n_labels"] > 1].copy().reset_index(drop=True)
     return group_map, group_summary, duplicate_groups, conflicting_groups
+
+
+def cluster_embeddings_kmeans(
+    embeddings: np.ndarray,
+    image_ids: Sequence[str],
+    n_clusters: int = 3,
+    seed: int = 42,
+    n_init: int = 10,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run unsupervised K-Means clustering on image embeddings and return cluster assignments and summary."""
+    kmeans = KMeans(n_clusters=n_clusters, random_state=seed, n_init=n_init)
+    cluster_labels = kmeans.fit_predict(embeddings)
+    clusters_df = pd.DataFrame({"id": [str(i) for i in image_ids], "cluster": cluster_labels.astype(int)})
+
+    counts = clusters_df["cluster"].value_counts().sort_index()
+    summary_df = pd.DataFrame(
+        {
+            "count": counts,
+            "percentage": (counts / len(clusters_df) * 100.0).round(2),
+        }
+    )
+    summary_df.index.name = "cluster"
+    return clusters_df, summary_df
+
+
+def show_cluster_samples(
+    data_dir: Path,
+    clusters_df: pd.DataFrame,
+    split: str = "train",
+    samples_per_cluster: int = 32,
+    cols: int = 8,
+    seed: int = 42,
+) -> None:
+    """Plot a grid of random representative images for each cluster for visual inspection."""
+    for cluster_id in sorted(clusters_df["cluster"].unique().tolist()):
+        cluster_images = clusters_df[clusters_df["cluster"] == cluster_id]
+        n_draw = min(samples_per_cluster, len(cluster_images))
+        sampled = cluster_images.sample(n=n_draw, random_state=seed)
+        show_image_grid(
+            data_dir,
+            sampled["id"].tolist(),
+            split=split,
+            cols=cols,
+            figsize_per_tile=2.25,
+            suptitle=f"Cluster {cluster_id} — {len(cluster_images)} Images (showing {n_draw})",
+        )
