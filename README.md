@@ -61,3 +61,44 @@ Run `notebooks/eda.ipynb` (backed by reusable utilities in `src/noisy_star_image
 3. **Duplicate Detection & Grouping** — Screens exact MD5 hashes (`0` exact duplicates), 64-bit DCT perceptual hashes (pHash), and top-5 EfficientNet-B0 cosine similarity neighbors; verifies candidates under all 8 dihedral (D4) rotations/flips via Pearson pixel correlation (`pix_corr >= 0.98` yields `387` pairs across `237` groups, `553` images, `41` label-conflicting groups).
 4. **Alien Intruder Detection** — Unsupervised 3-cluster K-Means on L2-normalized EfficientNet-B0 embeddings isolates `332` alien intruders (`7.67%`), leaving `3,996` clean star images.
 5. **Cross-Validation & Cleaning Export** — Builds `5` leakage-free `StratifiedGroupKFold` splits keeping duplicate groups isolated within a single fold (`798–801` validation images per fold), computes fold-specific `train_only` photometric/conflict flags without touching validation folds, and exports versioned CSV/JSON metadata (including `folds.csv`, `data_quality.csv`, `global_exclusions.csv`, `data_version.json`, and `eda_summary.json`) to `data/metadata/`.
+
+---
+
+## Data Loading & Augmentation Pipeline
+
+`src/noisy_star_image_classifier/dataset.py` consumes the exported metadata under `data/metadata/` and provides the PyTorch data layer for training, validation, and test inference:
+
+1. **Leakage-Free Fold & Normalization Helpers** — `load_fold_split()` reads `folds.csv` and optionally filters `train_only` flags (`high_noise`, `high_brightness`, `label_conflict`) from `data_quality.csv` strictly on the training split while keeping validation folds fixed. `get_normalization_stats()` supports both `"imagenet"` stats and fold-only `"dataset"` RGB stats computed via `compute_fold_rgb_stats()`.
+2. **Lazy Disk-Backed Dataset (`StarImageDataset`)** — Decodes `256 x 256` RGB PNGs on demand across labeled `(image, label)`, OOF `(image, label, id)`, and unlabeled test `(image, id)` modes without preloading raw image tensors into RAM/VRAM.
+3. **Composable `torchvision.transforms.v2` Pipelines & TTA** — `get_train_transforms()` supports composable atomic families (`geometric`, `photometric`, `erasing`, `cutouts`), shortcuts (`none`, `three_families`, `all`), arbitrary family lists (e.g., `["geometric", "photometric"]`), and optional per-transform overrides. Solid `RandomErasing(value=0.0)` is placed before `Normalize` for `"imagenet"` stats and after `Normalize` for `"dataset"` stats; small random-noise cutouts (`value="random"`) always run after `Normalize`. `get_tta_views()` provides deterministic TTA views up to the full 8-symmetry `d4` dihedral group.
+4. **Reproducible `DataLoader` Factories** — `create_fold_dataloaders()` wires fold splitting, normalization, transforms, seeded shuffling (`_seed_worker` + `torch.Generator`), and training-fold `compute_class_weights()` into `(train_loader, val_loader, split_info)`. `create_test_dataloader()` builds an unshuffled test loader aligned 1-to-1 with `test_index.csv` (`14,736` images).
+
+```python
+from pathlib import Path
+from noisy_star_image_classifier.dataset import create_fold_dataloaders, create_test_dataloader
+
+data_dir = Path("data")
+metadata_dir = data_dir / "metadata"
+
+train_loader, val_loader, split_info = create_fold_dataloaders(
+    data_dir=data_dir,
+    metadata_dir=metadata_dir,
+    fold=0,
+    batch_size=32,
+    augmentation=["geometric", "photometric"],
+    normalization="imagenet",
+    exclude_issues=None,  # optionally toggle ["high_noise", "high_brightness", "label_conflict"]
+)
+test_loader = create_test_dataloader(
+    data_dir=data_dir,
+    metadata_dir=metadata_dir,
+    mean=split_info["mean"],
+    std=split_info["std"],
+)
+```
+
+### Cleaning & Exclusion Policy
+
+Only the `332` alien intruders are **globally excluded** in `notebooks/eda.ipynb` before building `folds.csv`. The `train_only` quality issues — `high_noise` (top 5% per fold, `NOISE_QUANTILE = 0.95`), `high_brightness` (top 5% per fold, `BRIGHTNESS_QUANTILE = 0.95`), and `label_conflict` — are **only flagged** in `data_quality.csv` during EDA. The actual cut happens only when you pass them via `exclude_issues` to `load_fold_split()` or `create_fold_dataloaders()`, which filters `train_df` alone while leaving `folds.csv` and every validation fold strictly fixed (enabling all three removes ~10.9%–11.1% of each training fold and 0% of validation). To cut a larger percentage, adjust `NOISE_QUANTILE` / `BRIGHTNESS_QUANTILE` in Section 12.1 of `notebooks/eda.ipynb` and re-run Sections 12.1–12.2 (`export_cleaned_dataset()`).
+
+> **Avoid double filtering:** Do not remove `high_noise` or `high_brightness` globally before regenerating `folds.csv` while still passing them in `exclude_issues`. Because `build_cleaning_decisions()` flags a relative top-5% quantile of *whatever remains*, combining global removal with `exclude_issues` silently cuts a second 5% slice (and global removal also strips noisy/bright stars from validation, making CV scores optimistic and non-comparable to the `3,996`-image split). If you ever regenerate `folds.csv`, always regenerate `data_quality.csv` alongside it so fold-specific flags stay aligned with the new validation splits.
