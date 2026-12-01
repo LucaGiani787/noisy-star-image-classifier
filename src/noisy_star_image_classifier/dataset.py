@@ -14,7 +14,9 @@ import numpy as np
 import pandas as pd
 import torch
 from PIL import Image
+from torch import nn
 from torch.utils.data import Dataset
+from torchvision.transforms import v2 as transforms
 
 from noisy_star_image_classifier.utils import (
     IMAGENET_MEAN,
@@ -28,6 +30,18 @@ VALID_TRAIN_ONLY_ISSUES: frozenset[str] = frozenset(
     {"high_noise", "high_brightness", "label_conflict"}
 )
 VALID_NORMALIZATIONS: frozenset[str] = frozenset({"imagenet", "dataset"})
+ATOMIC_AUGMENTATION_FAMILIES: frozenset[str] = frozenset(
+    {"geometric", "photometric", "erasing", "cutouts"}
+)
+AUGMENTATION_SHORTCUTS: dict[str, tuple[str, ...]] = {
+    "none": (),
+    "three_families": ("geometric", "photometric", "erasing"),
+    "all": ("geometric", "photometric", "erasing", "cutouts"),
+}
+VALID_AUGMENTATION_PRESETS: frozenset[str] = (
+    ATOMIC_AUGMENTATION_FAMILIES | frozenset(AUGMENTATION_SHORTCUTS)
+)
+VALID_TTA_MODES: frozenset[str] = frozenset({"none", "mirror", "flips", "rot90", "d4"})
 
 
 def load_fold_split(
@@ -206,3 +220,170 @@ class StarImageDataset(Dataset):
         if self.return_id:
             return image, self.ids[idx]
         return image
+
+
+class RandomRot90(nn.Module):
+    """Lossless random rotation by 0, 90, 180, or 270 degrees (pickle-safe for DataLoader workers)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        k = int(torch.randint(0, 4, (1,)).item())
+        return torch.rot90(x, k=k, dims=(-2, -1)) if k > 0 else x
+
+
+def get_eval_transforms(
+    image_size: int = 256,
+    mean: Sequence[float] = IMAGENET_MEAN,
+    std: Sequence[float] = IMAGENET_STD,
+) -> transforms.Compose:
+    """Build deterministic preprocessing pipeline (PIL -> [0, 1] float32 -> normalized tensor)."""
+    ops: list[Callable] = [transforms.ToImage()]
+    if image_size != 256:
+        ops.append(transforms.Resize((image_size, image_size), antialias=True))
+    ops.extend(
+        [
+            transforms.ToDtype(torch.float32, scale=True),
+            transforms.Normalize(mean=list(mean), std=list(std)),
+        ]
+    )
+    return transforms.Compose(ops)
+
+
+def _resolve_augmentation_families(preset: str | Sequence[str]) -> frozenset[str]:
+    """Resolve a preset shortcut, atomic family name, or sequence of families into active families."""
+    if isinstance(preset, str):
+        if preset in AUGMENTATION_SHORTCUTS:
+            return frozenset(AUGMENTATION_SHORTCUTS[preset])
+        if preset in ATOMIC_AUGMENTATION_FAMILIES:
+            return frozenset({preset})
+        raise ValueError(
+            f"Unknown augmentation preset {preset!r}. "
+            f"Valid choices: {sorted(VALID_AUGMENTATION_PRESETS)}."
+        )
+
+    families: set[str] = set()
+    for item in preset:
+        if item == "none":
+            raise ValueError("Do not mix 'none' inside a sequence of augmentation families.")
+        if item in AUGMENTATION_SHORTCUTS:
+            families.update(AUGMENTATION_SHORTCUTS[item])
+        elif item in ATOMIC_AUGMENTATION_FAMILIES:
+            families.add(item)
+        else:
+            raise ValueError(
+                f"Unknown augmentation family {item!r}. "
+                f"Valid atomic families: {sorted(ATOMIC_AUGMENTATION_FAMILIES)}."
+            )
+    return frozenset(families)
+
+
+def get_train_transforms(
+    image_size: int = 256,
+    mean: Sequence[float] = IMAGENET_MEAN,
+    std: Sequence[float] = IMAGENET_STD,
+    preset: str | Sequence[str] = "geometric",
+    normalization: str = "imagenet",
+    *,
+    hflip_p: float = 0.5,
+    vflip_p: float = 0.5,
+    rot90: bool = True,
+    degrees: float = 15.0,
+    translate: tuple[float, float] | None = (0.1, 0.1),
+    scale: tuple[float, float] | None = (0.9, 1.1),
+    brightness: float = 0.2,
+    contrast: float = 0.2,
+    saturation: float = 0.2,
+    hue: float = 0.0,
+    erasing_p: float = 0.5,
+    erasing_scale: tuple[float, float] = (0.02, 0.15),
+    num_cutouts: int = 3,
+    cutout_p: float = 0.5,
+    cutout_scale: tuple[float, float] = (0.005, 0.02),
+) -> transforms.Compose:
+    """Build a composable training transform pipeline with optional per-transform overrides.
+
+    `preset` accepts:
+      - An atomic family: `'geometric'`, `'photometric'`, `'erasing'`, `'cutouts'`.
+      - A shortcut: `'none'`, `'three_families'`, `'all'`.
+      - Any sequence of families, e.g. `['geometric', 'photometric']`.
+
+    Erasing placement rule:
+      - `erasing` (`value=0.0`): applied before `Normalize` when `normalization='imagenet'`
+        (pure black sky patch), and after `Normalize` when `normalization='dataset'` (channel mean).
+      - `cutouts` (`value='random'`): always applied after `Normalize` because torchvision
+        samples standard normal N(0, 1) noise.
+    """
+    if normalization not in VALID_NORMALIZATIONS:
+        raise ValueError(
+            f"Unknown normalization {normalization!r}. "
+            f"Valid choices: {sorted(VALID_NORMALIZATIONS)}."
+        )
+
+    families = _resolve_augmentation_families(preset)
+
+    ops: list[Callable] = [transforms.ToImage()]
+    if image_size != 256:
+        ops.append(transforms.Resize((image_size, image_size), antialias=True))
+    ops.append(transforms.ToDtype(torch.float32, scale=True))
+
+    # 1. Geometric family (applied on [0, 1] float tensors)
+    if "geometric" in families:
+        if hflip_p > 0.0:
+            ops.append(transforms.RandomHorizontalFlip(p=hflip_p))
+        if vflip_p > 0.0:
+            ops.append(transforms.RandomVerticalFlip(p=vflip_p))
+        if rot90:
+            ops.append(RandomRot90())
+        if degrees > 0.0 or translate is not None or scale is not None:
+            ops.append(transforms.RandomAffine(degrees=degrees, translate=translate, scale=scale))
+
+    # 2. Photometric family (applied on [0, 1] float tensors)
+    if "photometric" in families and any(v > 0.0 for v in (brightness, contrast, saturation, hue)):
+        ops.append(
+            transforms.ColorJitter(
+                brightness=brightness,
+                contrast=contrast,
+                saturation=saturation,
+                hue=hue,
+            )
+        )
+
+    # 3a. Solid random erasing BEFORE Normalize when using ImageNet stats (black sky fill)
+    if "erasing" in families and erasing_p > 0.0 and normalization == "imagenet":
+        ops.append(transforms.RandomErasing(p=erasing_p, scale=erasing_scale, value=0.0))
+
+    # 4. Channel normalization
+    ops.append(transforms.Normalize(mean=list(mean), std=list(std)))
+
+    # 3b. Solid random erasing AFTER Normalize when using dataset stats (dark channel-mean fill)
+    if "erasing" in families and erasing_p > 0.0 and normalization == "dataset":
+        ops.append(transforms.RandomErasing(p=erasing_p, scale=erasing_scale, value=0.0))
+
+    # 5. Small random-noise cutouts ALWAYS AFTER Normalize (torchvision draws N(0, 1) noise)
+    if "cutouts" in families and num_cutouts > 0 and cutout_p > 0.0:
+        for _ in range(num_cutouts):
+            ops.append(transforms.RandomErasing(p=cutout_p, scale=cutout_scale, value="random"))
+
+    return transforms.Compose(ops)
+
+
+def get_tta_views(images: torch.Tensor, mode: str = "d4") -> list[torch.Tensor]:
+    """Generate deterministic Test-Time Augmentation views for an `(..., H, W)` image tensor."""
+    if mode not in VALID_TTA_MODES:
+        raise ValueError(f"Unknown TTA mode {mode!r}. Valid choices: {sorted(VALID_TTA_MODES)}.")
+
+    if mode == "none":
+        return [images]
+    if mode == "mirror":
+        return [images, images.flip(-1)]
+    if mode == "flips":
+        return [images, images.flip(-1), images.flip(-2), images.flip(-1).flip(-2)]
+    if mode == "rot90":
+        return [images] + [torch.rot90(images, k=k, dims=(-2, -1)) for k in (1, 2, 3)]
+
+    # Full D4 dihedral group: 4 lossless 90-degree rotations x {original, horizontal flip}
+    flipped = images.flip(-1)
+    return [images, flipped] + [
+        torch.rot90(base, k=k, dims=(-2, -1))
+        for k in (1, 2, 3)
+        for base in (images, flipped)
+    ]
