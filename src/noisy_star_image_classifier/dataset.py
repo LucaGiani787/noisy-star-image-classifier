@@ -7,15 +7,20 @@ strictly fit any dataset-specific normalization on training folds only.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+import torch
+from PIL import Image
+from torch.utils.data import Dataset
 
 from noisy_star_image_classifier.utils import (
     IMAGENET_MEAN,
     IMAGENET_STD,
     compute_dataset_rgb_stats,
+    image_path,
 )
 
 # Allowed fold-specific train-only quality flags exported in data_quality.csv
@@ -138,3 +143,66 @@ def get_normalization_stats(
     raise ValueError(
         f"Unknown normalization {normalization!r}. Valid choices: {sorted(VALID_NORMALIZATIONS)}."
     )
+
+
+class StarImageDataset(Dataset):
+    """Lazy disk-backed 256x256 RGB image dataset for training, validation, and test inference.
+
+    Output tuple depends on `(labeled, return_id)`:
+      - `(True, False)`:  `(image, label)` for standard training/validation loops.
+      - `(True, True)`:   `(image, label, sample_id)` for OOF prediction tracking.
+      - `(False, True)`:  `(image, sample_id)` for unlabeled test inference.
+      - `(False, False)`: `image` only.
+    """
+
+    def __init__(
+        self,
+        data_dir: Path,
+        df: pd.DataFrame,
+        split: str = "train",
+        transform: Callable | None = None,
+        labeled: bool = True,
+        return_id: bool = False,
+    ) -> None:
+        if "id" not in df.columns:
+            raise ValueError("Input DataFrame must contain an 'id' column.")
+        if labeled and "label" not in df.columns:
+            raise ValueError("Labeled dataset requires a 'label' column in `df`.")
+
+        root = Path(data_dir)
+        self.ids: list[str] = df["id"].astype(str).tolist()
+        if "relative_path" in df.columns:
+            self.paths: list[Path] = [root / str(p) for p in df["relative_path"].tolist()]
+        else:
+            self.paths = [image_path(root, split, img_id) for img_id in self.ids]
+
+        self.labels: torch.Tensor | None = (
+            torch.tensor(df["label"].astype(int).to_numpy(), dtype=torch.long) if labeled else None
+        )
+        self.transform = transform
+        self.labeled = labeled
+        self.return_id = return_id
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def __getitem__(self, idx: int):
+        with Image.open(self.paths[idx]) as im:
+            rgb = im.convert("RGB")
+            if self.transform is not None:
+                image = self.transform(rgb)
+            else:
+                # Default fallback: CHW float32 tensor scaled to [0, 1]
+                arr = np.asarray(rgb, dtype=np.uint8).copy()
+                image = torch.from_numpy(arr).permute(2, 0, 1).float() / 255.0
+
+        if self.labeled:
+            assert self.labels is not None
+            label = self.labels[idx]
+            if self.return_id:
+                return image, label, self.ids[idx]
+            return image, label
+
+        if self.return_id:
+            return image, self.ids[idx]
+        return image
