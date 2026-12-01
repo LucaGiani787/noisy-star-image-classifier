@@ -7,6 +7,7 @@ strictly fit any dataset-specific normalization on training folds only.
 
 from __future__ import annotations
 
+import random
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import pandas as pd
 import torch
 from PIL import Image
 from torch import nn
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 from torchvision.transforms import v2 as transforms
 
 from noisy_star_image_classifier.utils import (
@@ -387,3 +388,158 @@ def get_tta_views(images: torch.Tensor, mode: str = "d4") -> list[torch.Tensor]:
         for k in (1, 2, 3)
         for base in (images, flipped)
     ]
+
+
+def _seed_worker(worker_id: int) -> None:
+    """Seed Python and NumPy deterministically inside each DataLoader worker process."""
+    worker_seed = torch.initial_seed() % (2**32)
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+
+
+def compute_class_weights(
+    labels: Sequence[int] | np.ndarray,
+    num_classes: int = 10,
+) -> torch.Tensor:
+    """Compute balanced inverse-frequency class weights (`N / (K * N_c)`) strictly from training labels."""
+    label_arr = np.asarray(labels, dtype=np.int64)
+    counts = np.bincount(label_arr, minlength=num_classes)
+    if np.any(counts == 0):
+        raise ValueError(
+            f"Cannot compute balanced class weights with empty class(es): {counts.tolist()}"
+        )
+    weights = len(label_arr) / (num_classes * counts.astype(np.float64))
+    return torch.tensor(weights, dtype=torch.float32)
+
+
+def create_fold_dataloaders(
+    data_dir: Path,
+    metadata_dir: Path,
+    fold: int,
+    batch_size: int = 32,
+    eval_batch_size: int | None = None,
+    image_size: int = 256,
+    augmentation: str | Sequence[str] = "geometric",
+    exclude_issues: Sequence[str] | None = None,
+    normalization: str = "imagenet",
+    num_classes: int = 10,
+    num_workers: int = 0,
+    pin_memory: bool | None = None,
+    drop_last: bool = False,
+    val_return_id: bool = False,
+    seed: int = 42,
+    **augmentation_kwargs,
+) -> tuple[DataLoader, DataLoader, dict]:
+    """Build reproducible `(train_loader, val_loader, split_info)` for a single CV fold.
+
+    Extra keyword arguments (`augmentation_kwargs`) are forwarded directly to `get_train_transforms()`.
+    """
+    train_df, val_df = load_fold_split(metadata_dir, fold=fold, exclude_issues=exclude_issues)
+    mean, std = get_normalization_stats(
+        normalization=normalization,
+        metadata_dir=metadata_dir,
+        train_df=train_df,
+    )
+
+    train_tf = get_train_transforms(
+        image_size=image_size,
+        mean=mean,
+        std=std,
+        preset=augmentation,
+        normalization=normalization,
+        **augmentation_kwargs,
+    )
+    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std)
+
+    train_ds = StarImageDataset(
+        data_dir,
+        train_df,
+        split="train",
+        transform=train_tf,
+        labeled=True,
+        return_id=False,
+    )
+    val_ds = StarImageDataset(
+        data_dir,
+        val_df,
+        split="train",
+        transform=eval_tf,
+        labeled=True,
+        return_id=val_return_id,
+    )
+
+    use_pin_memory = torch.cuda.is_available() if pin_memory is None else pin_memory
+    val_bs = eval_batch_size if eval_batch_size is not None else batch_size
+    generator = torch.Generator().manual_seed(seed + fold)
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=use_pin_memory,
+        drop_last=drop_last,
+        worker_init_fn=_seed_worker,
+        generator=generator,
+        persistent_workers=(num_workers > 0),
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=val_bs,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=use_pin_memory,
+        worker_init_fn=_seed_worker,
+        persistent_workers=(num_workers > 0),
+    )
+
+    train_labels = train_df["label"].to_numpy()
+    val_labels = val_df["label"].to_numpy()
+    split_info = {
+        "fold": fold,
+        "n_train": len(train_df),
+        "n_val": len(val_df),
+        "exclude_issues": list(exclude_issues) if exclude_issues else [],
+        "normalization": normalization,
+        "mean": mean,
+        "std": std,
+        "image_size": image_size,
+        "augmentation": augmentation,
+        "train_class_counts": np.bincount(train_labels, minlength=num_classes).tolist(),
+        "val_class_counts": np.bincount(val_labels, minlength=num_classes).tolist(),
+        "class_weights": compute_class_weights(train_labels, num_classes=num_classes),
+    }
+    return train_loader, val_loader, split_info
+
+
+def create_test_dataloader(
+    data_dir: Path,
+    metadata_dir: Path,
+    batch_size: int = 64,
+    image_size: int = 256,
+    mean: Sequence[float] = IMAGENET_MEAN,
+    std: Sequence[float] = IMAGENET_STD,
+    num_workers: int = 0,
+    pin_memory: bool | None = None,
+) -> DataLoader:
+    """Build a deterministic, unshuffled test DataLoader yielding `(images, ids)` in submission order."""
+    test_df = load_test_index(metadata_dir, data_dir=data_dir)
+    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std)
+    test_ds = StarImageDataset(
+        data_dir,
+        test_df,
+        split="test",
+        transform=eval_tf,
+        labeled=False,
+        return_id=True,
+    )
+    use_pin_memory = torch.cuda.is_available() if pin_memory is None else pin_memory
+    return DataLoader(
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=use_pin_memory,
+        worker_init_fn=_seed_worker,
+        persistent_workers=(num_workers > 0),
+    )
