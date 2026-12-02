@@ -141,3 +141,13 @@ uv run python scripts/train.py \
   --folds 0 1 2 3 4 \
   --tta-mode d4
 ```
+
+### Per-Backbone Training Notebooks
+
+For interactive experimentation and hyperparameter tuning, three dedicated 9-section notebooks import the shared package utilities without duplicating training code:
+
+- `notebooks/train_densenet161.ipynb` — **DenseNet-161** (`12` feature stages, `26.5M` params, `BATCH_SIZE = 32`, `FINE_TUNED_STAGES = 12`, `FREEZE_BATCH_NORM = True`).
+- `notebooks/train_efficientnet_v2_m.ipynb` — **EfficientNetV2-M** (`9` feature stages, `52.9M` params, `BATCH_SIZE = 32`, `FINE_TUNED_STAGES = 9`, `FREEZE_BATCH_NORM = True`).
+- `notebooks/train_convnext_base.ipynb` — **ConvNeXt-Base** (`8` feature stages, `87.6M` params, `BATCH_SIZE = 16`, `FINE_TUNED_STAGES = 8`, `FREEZE_BATCH_NORM = False`).
+
+Each notebook centralizes all tunable settings in **Section 2** (`FOLD`, `AUGMENTATION`, `NORMALIZATION`, `EXCLUDE_ISSUES`, `LEARNING_RATE`, `FINE_TUNING_LEARNING_RATE`, `BACKBONE_LR_FACTOR`, `DROPOUT_RATE`, `FINE_TUNED_STAGES`, `METRIC = "weighted_f1"`, `PATIENCE`, `USE_CLASS_WEIGHTS`, `LABEL_SMOOTHING`, `SCHEDULER_TYPE`, and `MAX_BATCHES`), trains **From Scratch**, **Transfer Learning**, and **Fine-Tuning** with live loss/metric curves and per-stage gradient histograms, saves checkpoints under `models/<backbone>/`, compares all three regimes, and benchmarks deterministic TTA modes (`none`, `mirror`, `flips`, `rot90`, `d4`) alongside per-class recall and top confusion pairs.
