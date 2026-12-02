@@ -2725,3 +2725,138 @@ def export_submission(
     reloaded = pd.read_csv(out_path, dtype={"id": str})
     summary = validate_submission(reloaded, expected_ids=ref_ids, num_classes=num_classes)
     return out_path, summary
+
+
+# ---------------------------------------------------------------------------
+# OOF error analysis and quality-stratified diagnostics
+# ---------------------------------------------------------------------------
+
+
+def _annotate_oof_with_quality(
+    oof_df: pd.DataFrame,
+    metadata_dir: Path | str,
+) -> pd.DataFrame:
+    """Enrich an OOF predictions DataFrame with photometric stats and leak-free quality flags.
+
+    Compares each validation sample's ``noise_est`` and ``brightness`` against its
+    own fold's training-derived cutoffs from ``cleaning_thresholds.csv`` and flags
+    whether its ``group_id`` belongs to a label-conflicting near-duplicate group.
+
+    Args:
+        oof_df: OOF predictions table containing at least ``'id'`` and ``'label'``.
+        metadata_dir: Directory containing ``folds.csv``, ``image_stats.csv``, and
+            ``cleaning_thresholds.csv``.
+
+    Returns:
+        Copy of ``oof_df`` enriched with ``group_id``, ``brightness``, ``noise_est``,
+        ``contrast``, ``color_spread``, ``is_high_noise``, ``is_high_brightness``,
+        ``is_label_conflict``, and ``is_any_flagged``.
+    """
+    meta_dir = Path(metadata_dir)
+    enriched = oof_df.copy()
+    enriched["id"] = enriched["id"].astype(str)
+
+    folds_df = pd.read_csv(meta_dir / "folds.csv", dtype={"id": str, "group_id": str})
+    stats_df = pd.read_csv(meta_dir / "image_stats.csv", dtype={"id": str})
+    thr_df = pd.read_csv(meta_dir / "cleaning_thresholds.csv")
+
+    # Identify duplicate groups whose images carry conflicting labels in folds.csv
+    labels_per_group = folds_df.groupby("group_id")["label"].nunique()
+    conflict_groups = set(labels_per_group[labels_per_group > 1].index)
+
+    join_fold_cols = ["id", "group_id"] + ([] if "fold" in enriched.columns else ["fold"])
+    enriched = enriched.merge(folds_df[join_fold_cols], on="id", how="left", validate="one_to_one")
+
+    stat_cols = [c for c in ("brightness", "noise_est", "contrast", "color_spread") if c in stats_df.columns]
+    enriched = enriched.merge(stats_df[["id", *stat_cols]], on="id", how="left", validate="one_to_one")
+    enriched = enriched.merge(
+        thr_df[["fold", "noise_threshold", "brightness_threshold"]],
+        on="fold",
+        how="left",
+    )
+
+    enriched["is_high_noise"] = (
+        enriched["noise_est"] > enriched["noise_threshold"]
+        if "noise_est" in enriched.columns
+        else False
+    )
+    enriched["is_high_brightness"] = (
+        enriched["brightness"] > enriched["brightness_threshold"]
+        if "brightness" in enriched.columns
+        else False
+    )
+    enriched["is_label_conflict"] = enriched["group_id"].isin(conflict_groups)
+    enriched["is_any_flagged"] = (
+        enriched["is_high_noise"] | enriched["is_high_brightness"] | enriched["is_label_conflict"]
+    )
+    return enriched.drop(columns=["noise_threshold", "brightness_threshold"])
+
+
+def summarize_errors_by_quality(
+    oof_df: pd.DataFrame,
+    metadata_dir: Path | str,
+) -> pd.DataFrame:
+    """Compare OOF accuracy, error rate, and Weighted F1 across image-quality slices.
+
+    Slices validation predictions into ``all``, ``clean`` (unflagged),
+    ``any_flagged``, ``high_noise``, ``high_brightness``, and ``label_conflict``
+    subsets using fold-aligned training thresholds to quantify how each artifact
+    affects model performance.
+
+    Args:
+        oof_df: OOF predictions table containing ``'id'``, ``'label'``, and ``'pred'``.
+        metadata_dir: Directory containing ``folds.csv``, ``image_stats.csv``, and
+            ``cleaning_thresholds.csv``.
+
+    Returns:
+        DataFrame indexed by slice name with ``n_images``, ``pct_of_oof``,
+        ``n_errors``, ``error_rate_pct``, ``accuracy``, ``f1_macro``, and
+        ``f1_weighted``.
+    """
+    enriched = _annotate_oof_with_quality(oof_df, metadata_dir=metadata_dir)
+    n_total = max(len(enriched), 1)
+
+    slices: list[tuple[str, pd.Series]] = [
+        ("all", pd.Series(True, index=enriched.index)),
+        ("clean (unflagged)", ~enriched["is_any_flagged"]),
+        ("any_flagged", enriched["is_any_flagged"]),
+        ("high_noise", enriched["is_high_noise"]),
+        ("high_brightness", enriched["is_high_brightness"]),
+        ("label_conflict", enriched["is_label_conflict"]),
+    ]
+
+    rows: list[dict] = []
+    for name, mask in slices:
+        sub = enriched[mask]
+        n = len(sub)
+        if n == 0:
+            rows.append(
+                {
+                    "slice": name,
+                    "n_images": 0,
+                    "pct_of_oof": 0.0,
+                    "n_errors": 0,
+                    "error_rate_pct": np.nan,
+                    "accuracy": np.nan,
+                    "f1_macro": np.nan,
+                    "f1_weighted": np.nan,
+                }
+            )
+            continue
+        y_t = sub["label"].astype(int).to_numpy()
+        y_p = sub["pred"].astype(int).to_numpy()
+        n_err = int((y_t != y_p).sum())
+        metrics = compute_classification_metrics(y_t, y_p)
+        rows.append(
+            {
+                "slice": name,
+                "n_images": int(n),
+                "pct_of_oof": round(100.0 * n / n_total, 2),
+                "n_errors": n_err,
+                "error_rate_pct": round(100.0 * n_err / n, 2),
+                "accuracy": round(metrics["accuracy"], 4),
+                "f1_macro": round(metrics["f1_macro"], 4),
+                "f1_weighted": round(metrics["f1_weighted"], 4),
+            }
+        )
+    return pd.DataFrame(rows).set_index("slice")
