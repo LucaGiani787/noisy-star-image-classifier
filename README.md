@@ -184,3 +184,14 @@ uv run python scripts/evaluate.py \
   --save-probs \
   --run-name ensemble_3backbones
 ```
+
+---
+
+## Error Analysis & Explainability
+
+`notebooks/error_analysis_explainability.ipynb` (backed by reusable diagnostics in `src/noisy_star_image_classifier/utils.py`) audits trained checkpoints (`densenet161`, `efficientnet_v2_m`, `convnext_base`) and OOF predictions across four diagnostic stages:
+
+1. **OOF Error Profiling & Quality-Stratified Breakdown** — Loads any saved checkpoint (or precomputed `oof_predictions.csv`), reports Accuracy, Macro F1, leaderboard **Weighted F1**, raw/normalized confusion matrices, per-class recall, and top-10 confusion pairs, and slices performance via `summarize_errors_by_quality()` across `clean (unflagged)`, `high_noise`, `high_brightness`, and `label_conflict` subsets using fold-aligned training thresholds without leakage.
+2. **Most Confident Mistakes Inspector** — `find_most_confident_mistakes()` ranks misclassified OOF predictions by highest predicted-class confidence (`pred_confidence`, `true_confidence`, `confidence_margin`) enriched with photometric and quality flags, and `plot_most_confident_mistakes()` renders an annotated visual gallery to spot likely label conflicts or artifact-driven errors.
+3. **Class-Specific & Multi-Stage Grad-CAM** — `grad_cam()` (cloned activations + tensor gradient hooks, safe on frozen transfer-learning backbones and in-place activations across all three architectures) and `show_cam_overlays()` compare **Predicted-Class** vs. **True-Class** spatial attention on correct predictions and mistakes, and trace attention progression across semantic stages (`default_gradcam_layers()`).
+4. **Attention Contours & Spatial Shift Check** — `plot_attention_masks()` highlights thresholded attention contours (`>= 0.5`) over star images, and horizontal spatial-shift Grad-CAM overlays (`-48 px`, `0 px`, `+48 px`) verify that the network tracks the astronomical object rather than static frame borders or background noise.
