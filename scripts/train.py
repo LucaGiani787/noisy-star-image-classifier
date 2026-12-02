@@ -70,7 +70,15 @@ MODE_DISPLAY_NAMES: dict[str, str] = {
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Construct the command-line argument parser for CV training runs."""
+    """Construct the command-line argument parser for CV training runs.
+
+    Configures path overrides, backbone and training-regime choices,
+    optimizer/scheduler/early-stopping hyperparameters, dataset/augmentation
+    controls, and dry-run utilities.
+
+    Returns:
+        Configured ``argparse.ArgumentParser`` instance.
+    """
     parser = argparse.ArgumentParser(
         description="Train and evaluate noisy-star image classifiers across CV folds."
     )
@@ -199,7 +207,20 @@ def _build_optimizer(
     weight_decay: float,
     backbone_lr_factor: float = 1.0,
 ) -> torch.optim.Optimizer:
-    """Create Adam or AdamW over trainable parameters with optional differential backbone LR."""
+    """Create an Adam or AdamW optimizer over trainable model parameters.
+
+    Args:
+        model: ``StarClassifier`` whose trainable parameters will be optimized.
+        optimizer_name: Optimizer family, either ``'adamw'`` or ``'adam'``.
+        lr: Base learning rate (applied to the head and to the backbone when
+            ``backbone_lr_factor == 1.0``).
+        weight_decay: L2 / decoupled weight-decay coefficient.
+        backbone_lr_factor: Multiplier applied to ``lr`` for backbone feature
+            stages; ``1.0`` uses a uniform learning rate across all trainable layers.
+
+    Returns:
+        Instantiated PyTorch optimizer.
+    """
     if backbone_lr_factor != 1.0:
         params = model.parameter_groups(backbone_lr=lr * backbone_lr_factor, head_lr=lr)
     else:
@@ -215,7 +236,19 @@ def _build_scheduler(
     optimizer: torch.optim.Optimizer,
     epochs: int,
 ) -> object | None:
-    """Create the requested LR scheduler (or None)."""
+    """Create the requested learning-rate scheduler for a training stage.
+
+    Args:
+        scheduler_name: One of ``'cosine'``, ``'plateau'``, or ``'none'``.
+        optimizer: Optimizer instance to schedule.
+        epochs: Total epochs planned for the stage (sets ``T_max`` for cosine decay).
+
+    Returns:
+        Instantiated learning-rate scheduler, or ``None`` when ``scheduler_name == 'none'``.
+
+    Raises:
+        ValueError: If ``scheduler_name`` is not recognized.
+    """
     if scheduler_name == "none":
         return None
     if scheduler_name == "cosine":
@@ -235,7 +268,19 @@ def _build_mode_model(
     mode: str,
     init_state_dict: dict[str, torch.Tensor] | None = None,
 ) -> StarClassifier:
-    """Instantiate a StarClassifier for `mode`, honoring `--no-pretrained` for offline dry runs."""
+    """Instantiate a ``StarClassifier`` configured for the requested training regime.
+
+    Honors ``args.no_pretrained`` during offline or CPU dry runs so weight
+    downloads are skipped when no ``init_state_dict`` is supplied.
+
+    Args:
+        args: Parsed CLI namespace containing backbone and architecture hyperparameters.
+        mode: One of ``'from_scratch'``, ``'transfer_learning'``, or ``'fine_tuning'``.
+        init_state_dict: Optional checkpoint weights used to warm-start fine-tuning.
+
+    Returns:
+        Configured ``StarClassifier`` module ready to be moved to the target device.
+    """
     freeze_bn = not args.no_freeze_bn
     if args.no_pretrained and init_state_dict is None:
         if mode == "from_scratch":
@@ -277,7 +322,17 @@ def _build_mode_model(
 
 
 def _json_safe(obj: object) -> object:
-    """Recursively convert Paths, tensors, and NumPy scalars for JSON serialization."""
+    """Recursively convert non-JSON-native objects into JSON-serializable equivalents.
+
+    Converts ``Path`` instances to strings, PyTorch tensors to nested lists,
+    and NumPy integer/floating scalars to built-in Python numeric types.
+
+    Args:
+        obj: Arbitrary Python object, container, tensor, or path.
+
+    Returns:
+        JSON-serializable representation of ``obj``.
+    """
     if isinstance(obj, Path):
         return str(obj)
     if isinstance(obj, torch.Tensor):
@@ -294,7 +349,17 @@ def _json_safe(obj: object) -> object:
 
 
 def _modes_to_run(args: argparse.Namespace) -> list[str]:
-    """Resolve the ordered sequence of training regimes to execute per fold."""
+    """Resolve the ordered sequence of training regimes to execute per fold.
+
+    Expands ``'all'`` into all three regimes and prepends ``'transfer_learning'``
+    ahead of ``'fine_tuning'`` when no ``--init-checkpoint`` is supplied.
+
+    Args:
+        args: Parsed CLI namespace containing ``mode`` and ``init_checkpoint``.
+
+    Returns:
+        Ordered list of regime names to execute.
+    """
     if args.mode == "all":
         return ["from_scratch", "transfer_learning", "fine_tuning"]
     if args.mode == "fine_tuning" and args.init_checkpoint is None:
@@ -309,7 +374,23 @@ def train_fold(
     run_dir: Path,
     device: torch.device,
 ) -> tuple[dict, pd.DataFrame]:
-    """Train requested mode(s) on a single CV fold and return fold summary + OOF DataFrame."""
+    """Train requested regime(s) on a single CV fold and export fold artifacts.
+
+    Saves per-mode checkpoints, histories, learning curves, optional multi-mode
+    comparison tables/plots, the winning ``fold_{fold}_best.pt`` checkpoint, and
+    returns out-of-fold validation probabilities (with optional TTA).
+
+    Args:
+        fold: Zero-based cross-validation fold index.
+        args: Parsed CLI hyperparameters and runtime configuration.
+        metadata_dir: Directory containing ``folds.csv`` and metadata CSVs.
+        run_dir: Output directory where checkpoints, plots, and logs are saved.
+        device: Target PyTorch compute device.
+
+    Returns:
+        Tuple ``(fold_summary, oof_df)`` containing per-fold metrics/metadata and
+        the out-of-fold validation predictions DataFrame.
+    """
     augmentation: str | list[str] = (
         args.augmentation[0] if len(args.augmentation) == 1 else list(args.augmentation)
     )
@@ -528,7 +609,18 @@ def train_fold(
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Entry point for CLI CV training."""
+    """Execute the CLI cross-validation training and OOF export workflow.
+
+    Args:
+        argv: Optional list of CLI argument strings; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        None. Writes ``oof_predictions.csv``, ``run_summary.json``, and per-fold
+        checkpoints and plots under ``models/<run_name>/``.
+
+    Raises:
+        ValueError: If ``--init-checkpoint`` is combined with more than one fold.
+    """
     args = build_parser().parse_args(argv)
     if args.init_checkpoint is not None and len(args.folds) > 1:
         raise ValueError("--init-checkpoint can only be used when training a single fold.")

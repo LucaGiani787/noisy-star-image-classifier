@@ -60,7 +60,23 @@ def _replace_classifier_head(
     num_classes: int,
     dropout_rate: float,
 ) -> None:
-    """Replace the ImageNet classification head with a `num_classes` head preserving architecture norms."""
+    """Replace the ImageNet classification head with a task-specific head.
+
+    Preserves architecture-specific pooling/normalization layers ahead of the
+    final linear projection (such as ConvNeXt's ``LayerNorm2d`` and ``Flatten``).
+
+    Args:
+        backbone_name: Registered backbone identifier from ``SUPPORTED_BACKBONES``.
+        backbone: Instantiated ``torchvision`` backbone module modified in place.
+        num_classes: Number of target output classes.
+        dropout_rate: Dropout probability placed immediately before the linear layer.
+
+    Returns:
+        None. Modifies ``backbone.classifier`` in place.
+
+    Raises:
+        ValueError: If ``backbone_name`` is not in ``SUPPORTED_BACKBONES``.
+    """
     if backbone_name == "densenet161":
         in_features = backbone.classifier.in_features
         backbone.classifier = nn.Sequential(
@@ -121,6 +137,21 @@ class StarClassifier(nn.Module):
         dropout_rate: float = 0.1,
         freeze_batch_norm: bool = False,
     ) -> None:
+        """Initialize the backbone, replace the classification head, and freeze requested stages.
+
+        Args:
+            backbone_name: Backbone architecture key from ``SUPPORTED_BACKBONES``.
+            num_classes: Number of target classes for the classification head.
+            pretrained: Whether to load general-purpose ImageNet-1K pretrained weights.
+            trainable_stages: Trailing feature stages left trainable (``None`` for all,
+                ``0`` for classifier head only).
+            dropout_rate: Dropout probability in ``[0.0, 1.0)`` before the output linear layer.
+            freeze_batch_norm: Whether to force all ``nn.BatchNorm2d`` layers to remain in
+                evaluation mode during training.
+
+        Raises:
+            ValueError: If ``backbone_name`` is unknown or ``dropout_rate`` is outside ``[0.0, 1.0)``.
+        """
         super().__init__()
         if backbone_name not in _BACKBONE_SPECS:
             raise ValueError(
@@ -146,7 +177,11 @@ class StarClassifier(nn.Module):
 
     @property
     def num_stages(self) -> int:
-        """Total number of sequential feature stages in ``self.backbone.features``."""
+        """Return the number of sequential feature stages in the backbone.
+
+        Returns:
+            Integer count of child stages inside ``self.backbone.features``.
+        """
         return len(self.backbone.features)
 
     def set_trainable_stages(
@@ -154,7 +189,23 @@ class StarClassifier(nn.Module):
         trainable_stages: int | None,
         freeze_batch_norm: bool | None = None,
     ) -> None:
-        """Freeze all feature stages except the last ``trainable_stages`` (None trains all)."""
+        """Freeze leading feature stages so only the last ``trainable_stages`` train.
+
+        Resets all backbone parameters to trainable first, applies stage freezing
+        (clamping safely when ``trainable_stages >= num_stages``), and immediately
+        synchronizes ``.eval()`` states on frozen stages and BatchNorm layers.
+
+        Args:
+            trainable_stages: Number of trailing stages to train, ``0`` to freeze all
+                feature stages, or ``None`` to train the entire backbone.
+            freeze_batch_norm: Optional override for ``self.freeze_batch_norm``.
+
+        Returns:
+            None.
+
+        Raises:
+            ValueError: If ``trainable_stages`` is negative.
+        """
         if trainable_stages is not None and trainable_stages < 0:
             raise ValueError(
                 f"trainable_stages must be None or a non-negative integer; got {trainable_stages}."
@@ -180,7 +231,15 @@ class StarClassifier(nn.Module):
         self.train(self.training)
 
     def train(self, mode: bool = True) -> StarClassifier:
-        """Switch training mode while keeping frozen stages (and optional BatchNorms) in eval mode."""
+        """Set module training mode while keeping frozen stages and BatchNorms in eval mode.
+
+        Args:
+            mode: Desired training mode for unfrozen modules (``True`` for train,
+                ``False`` for evaluation).
+
+        Returns:
+            This ``StarClassifier`` instance.
+        """
         super().train(mode)
         for stage in self.frozen:
             stage.eval()
@@ -191,7 +250,11 @@ class StarClassifier(nn.Module):
         return self
 
     def trainable_parameters(self) -> list[nn.Parameter]:
-        """Return the list of parameters that currently require gradients."""
+        """Collect all model parameters that currently require gradients.
+
+        Returns:
+            List of ``nn.Parameter`` objects with ``requires_grad == True``.
+        """
         return [p for p in self.parameters() if p.requires_grad]
 
     def parameter_groups(
@@ -199,7 +262,19 @@ class StarClassifier(nn.Module):
         backbone_lr: float,
         head_lr: float | None = None,
     ) -> list[dict]:
-        """Build optimizer parameter groups with optional differential learning rates."""
+        """Build optimizer parameter groups with optional differential learning rates.
+
+        Omits any group containing zero trainable parameters (for instance, the
+        backbone group during linear-probe transfer learning).
+
+        Args:
+            backbone_lr: Learning rate assigned to trainable backbone feature stages
+                (or to all trainable parameters when ``head_lr`` is omitted/equal).
+            head_lr: Optional distinct learning rate for the classifier head.
+
+        Returns:
+            List of optimizer parameter-group dictionaries ``{'params': ..., 'lr': ...}``.
+        """
         if head_lr is None or head_lr == backbone_lr:
             params = self.trainable_parameters()
             return [{"params": params, "lr": backbone_lr}] if params else []
@@ -215,6 +290,14 @@ class StarClassifier(nn.Module):
         return groups
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute raw class logits for a batch of normalized RGB images.
+
+        Args:
+            x: Input image tensor of shape ``(B, 3, H, W)``.
+
+        Returns:
+            Logit tensor of shape ``(B, num_classes)``.
+        """
         return self.backbone(x)
 
 
@@ -276,7 +359,15 @@ def build_star_model(
 
 
 def stage_layers(model: StarClassifier) -> dict[str, nn.Module]:
-    """Return an ordered mapping of backbone stages and classifier for gradient inspection."""
+    """Return an ordered mapping of backbone stages and classifier for gradient inspection.
+
+    Args:
+        model: ``StarClassifier`` instance whose feature stages and head are inspected.
+
+    Returns:
+        Dictionary mapping human-readable stage labels (plus ``'Classifier'``) to
+        their corresponding ``nn.Module`` objects.
+    """
     layers: dict[str, nn.Module] = {}
     for idx, (child_name, module) in enumerate(model.backbone.features.named_children()):
         label = f"Stage {idx}" if child_name.isdigit() else f"Stage {idx} ({child_name})"
@@ -286,12 +377,26 @@ def stage_layers(model: StarClassifier) -> dict[str, nn.Module]:
 
 
 def count_trainable_params(model: nn.Module) -> int:
-    """Return the number of parameters that currently receive gradients."""
+    """Count parameters that currently receive gradients during backpropagation.
+
+    Args:
+        model: PyTorch module to inspect.
+
+    Returns:
+        Total number of scalar elements across parameters with ``requires_grad == True``.
+    """
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
 def count_total_params(model: nn.Module) -> int:
-    """Return the total number of parameters in ``model``."""
+    """Count all parameters (trainable and frozen) contained in a model.
+
+    Args:
+        model: PyTorch module to inspect.
+
+    Returns:
+        Total number of scalar parameter elements in ``model``.
+    """
     return sum(p.numel() for p in model.parameters())
 
 
@@ -304,6 +409,19 @@ class Ensemble(nn.Module):
         weights: Sequence[float] | None = None,
         mode: str = "probs",
     ) -> None:
+        """Initialize the ensemble with member models and optional normalized weights.
+
+        Args:
+            members: Non-empty sequence of trained PyTorch classification models.
+            weights: Optional positive weights matching ``members``; defaults to equal
+                averaging and is normalized to sum to ``1.0``.
+            mode: Aggregation space, either ``'probs'`` (average softmax probabilities)
+                or ``'logits'`` (average raw logits).
+
+        Raises:
+            ValueError: If ``members`` is empty, ``mode`` is invalid, or ``weights``
+                length/sum is invalid.
+        """
         super().__init__()
         if not members:
             raise ValueError("Ensemble requires at least one member model.")
@@ -327,6 +445,15 @@ class Ensemble(nn.Module):
         self.weights: tuple[float, ...] = tuple(norm_weights)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute weighted ensemble predictions in probability or logit space.
+
+        Args:
+            x: Input batch tensor of shape ``(B, 3, H, W)``.
+
+        Returns:
+            Aggregated float32 tensor of shape ``(B, C)`` representing class
+            probabilities (when ``mode='probs'``) or logits (when ``mode='logits'``).
+        """
         combined: torch.Tensor | None = None
         for member, weight in zip(self.members, self.weights):
             logits = member(x).float()
@@ -336,6 +463,13 @@ class Ensemble(nn.Module):
         return combined
 
     def predict_proba(self, x: torch.Tensor) -> torch.Tensor:
-        """Return class probabilities regardless of whether ``mode`` averages probs or logits."""
+        """Return calibrated class probabilities regardless of aggregation mode.
+
+        Args:
+            x: Input batch tensor of shape ``(B, 3, H, W)``.
+
+        Returns:
+            Float32 probability tensor of shape ``(B, C)`` summing to ``1.0`` per row.
+        """
         out = self.forward(x)
         return out if self.mode == "probs" else torch.softmax(out, dim=1)

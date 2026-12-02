@@ -54,7 +54,15 @@ METRIC_LABELS: dict[str, str] = {
 
 
 def set_seed(seed: int = 42) -> np.random.Generator:
-    """Seed Python, NumPy (and PyTorch if installed) and return a seeded NumPy Generator."""
+    """Seed Python, NumPy, and PyTorch RNGs for reproducible runs.
+
+    Args:
+        seed: Integer random seed applied across ``random``, ``numpy``, and
+            ``torch`` (CPU and all CUDA devices when available).
+
+    Returns:
+        Seeded ``np.random.Generator`` initialized with ``seed``.
+    """
     random.seed(seed)
     np.random.seed(seed)
     try:
@@ -72,7 +80,18 @@ def apply_plot_style(
     palette: Sequence[str] | None = None,
     font_scale: float = 1.1,
 ) -> None:
-    """Configure the shared colour-blind-safe plot style (seaborn or matplotlib fallback)."""
+    """Configure the shared colour-blind-safe plotting theme.
+
+    Uses ``seaborn.set_theme`` when seaborn is installed, falling back cleanly
+    to equivalent ``matplotlib.rcParams`` settings otherwise.
+
+    Args:
+        palette: Optional sequence of hex colour strings; defaults to ``PALETTE``.
+        font_scale: Multiplicative scaling factor forwarded to seaborn when present.
+
+    Returns:
+        None.
+    """
     colors = list(palette) if palette is not None else PALETTE
     try:
         import seaborn as sns
@@ -98,7 +117,19 @@ def apply_plot_style(
 
 
 def print_classification_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
-    """Print and return Accuracy, Macro Precision/Recall/F1, and Weighted F1."""
+    """Compute, print, and return summary classification metrics.
+
+    Highlights the competition leaderboard metric (Weighted F1) alongside
+    Accuracy and Macro Precision/Recall/F1 for class-level visibility.
+
+    Args:
+        y_true: 1D array of ground-truth integer class labels.
+        y_pred: 1D array of predicted integer class labels.
+
+    Returns:
+        Dictionary with keys ``accuracy``, ``precision_macro``, ``recall_macro``,
+        ``f1_macro``, and ``f1_weighted``.
+    """
     metrics = {
         "accuracy": float(accuracy_score(y_true, y_pred)),
         "precision_macro": float(precision_score(y_true, y_pred, average="macro", zero_division=0)),
@@ -115,12 +146,30 @@ def print_classification_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict
 
 
 def image_path(data_dir: Path, split: str, image_id: str) -> Path:
-    """Return the local PNG path for `image_id` inside `data_dir / split`."""
+    """Build the filesystem path to a single competition PNG image.
+
+    Args:
+        data_dir: Root directory containing split subdirectories.
+        split: Dataset split subfolder name (e.g., ``'train'`` or ``'test'``).
+        image_id: Stem identifier of the image without the ``.png`` extension.
+
+    Returns:
+        Resolved ``Path`` pointing to ``data_dir / split / f'{image_id}.png'``.
+    """
     return Path(data_dir) / split / f"{image_id}.png"
 
 
 def load_rgb(data_dir: Path, split: str, image_id: str) -> np.ndarray:
-    """Load a single image as an `(H, W, 3)` uint8 RGB NumPy array."""
+    """Load a single PNG image from disk as an RGB uint8 NumPy array.
+
+    Args:
+        data_dir: Root directory containing split subdirectories.
+        split: Dataset split subfolder name (e.g., ``'train'`` or ``'test'``).
+        image_id: Stem identifier of the image to decode.
+
+    Returns:
+        NumPy uint8 array of shape ``(H, W, 3)`` in RGB channel order.
+    """
     with Image.open(image_path(data_dir, split, image_id)) as im:
         return np.asarray(im.convert("RGB"))
 
@@ -134,7 +183,20 @@ def show_image_grid(
     figsize_per_tile: float = 2.6,
     suptitle: str | None = None,
 ) -> None:
-    """Display a grid of RGB images given a sequence of sample IDs."""
+    """Render a grid of RGB images for visual inspection.
+
+    Args:
+        data_dir: Root directory containing split subdirectories.
+        ids: Ordered sequence of image IDs to display.
+        split: Dataset split subfolder containing the images.
+        titles: Optional per-tile titles aligned with ``ids``; defaults to ``ids``.
+        cols: Maximum number of image columns per row.
+        figsize_per_tile: Figure size in inches allocated per tile side.
+        suptitle: Optional figure-level title.
+
+    Returns:
+        None.
+    """
     n = len(ids)
     if n == 0:
         return
@@ -166,7 +228,20 @@ def show_samples_per_class(
     split: str = "train",
     suptitle: str = "Random Training Samples per Class",
 ) -> None:
-    """Display a `(samples_per_class x num_classes)` grid of random images per class."""
+    """Render a ``(samples_per_class x num_classes)`` grid of random samples per class.
+
+    Args:
+        data_dir: Root directory containing the image split folder.
+        train_df: Labeled DataFrame containing ``'id'`` and ``'label'`` columns.
+        num_classes: Total number of classes to display as columns.
+        samples_per_class: Number of random rows sampled without replacement per class.
+        rng: Optional NumPy random generator; defaults to ``default_rng(42)``.
+        split: Split subfolder name containing the images.
+        suptitle: Figure title displayed above the grid.
+
+    Returns:
+        None.
+    """
     generator = rng if rng is not None else np.random.default_rng(42)
     fig, axes = plt.subplots(
         samples_per_class,
@@ -193,7 +268,15 @@ def show_samples_per_class(
 
 
 def _inspect_one(item: tuple[Path, str, str, int | None]) -> dict:
-    """Decode one image from memory (single disk read) and compute file + RGB statistics."""
+    """Decode one image from a single disk read and compute integrity and RGB stats.
+
+    Args:
+        item: Tuple ``(data_dir, split, img_id, label)`` describing the target image.
+
+    Returns:
+        Dictionary containing file byte size, MD5 hash, readability flag, image
+        dimensions/mode, and per-channel photometric statistics in ``[0, 1]``.
+    """
     data_dir, split, img_id, label = item
     path = image_path(data_dir, split, img_id)
     raw_bytes = path.read_bytes()
@@ -247,7 +330,20 @@ def compute_image_stats(
     seed: int = 42,
     max_workers: int | None = None,
 ) -> pd.DataFrame:
-    """Extract file metadata, MD5 hash, and per-image RGB statistics in parallel."""
+    """Extract file metadata, MD5 hashes, and per-image RGB statistics in parallel.
+
+    Args:
+        data_dir: Root directory containing the split image folder.
+        df: DataFrame with an ``'id'`` column (and optional ``'label'`` column).
+        split: Subdirectory name under ``data_dir`` (``'train'`` or ``'test'``).
+        max_samples: Optional sample cap for faster exploratory profiling.
+        seed: Random seed used when subsampling ``df``.
+        max_workers: Thread pool worker count; defaults to ``min(8, cpu_count)``.
+
+    Returns:
+        DataFrame with one row per scanned image containing integrity, MD5, and
+        photometric summary columns.
+    """
     work_df = (
         df
         if (max_samples is None or max_samples >= len(df))
@@ -265,7 +361,17 @@ def compute_image_stats(
 
 
 def compute_dataset_rgb_stats(stats_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Compute exact dataset-wide RGB mean and std from per-image `stats_df`."""
+    """Pool exact dataset-wide RGB mean and std from per-image summary statistics.
+
+    Applies the law of total variance across per-image channel means and standard
+    deviations (exact because all images share identical pixel counts).
+
+    Args:
+        stats_df: DataFrame with ``mean_r/g/b`` and ``std_r/g/b`` columns.
+
+    Returns:
+        Tuple ``(mean_rgb, std_rgb)`` of shape-``(3,)`` float NumPy arrays.
+    """
     mean_rgb = stats_df[["mean_r", "mean_g", "mean_b"]].mean().to_numpy()
     std_rgb = np.sqrt(
         stats_df[["std_r", "std_g", "std_b"]].pow(2).mean().to_numpy()
@@ -282,7 +388,22 @@ def compute_spatial_moments(
     split: str = "train",
     max_workers: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Stream training images to compute global mean/std and per-class mean images."""
+    """Stream training images to compute per-pixel global and per-class spatial moments.
+
+    Args:
+        data_dir: Root directory containing the image split folder.
+        train_df: Labeled DataFrame with ``'id'`` and ``'label'`` columns.
+        num_classes: Total number of classes.
+        image_size: Square spatial resolution of all input images.
+        split: Split subfolder name containing the images.
+        max_workers: Thread pool size for parallel PNG decoding.
+
+    Returns:
+        Tuple ``(global_mean, global_std, class_means, class_cnt)`` where
+        ``global_mean`` and ``global_std`` have shape ``(H, W, 3)``,
+        ``class_means`` has shape ``(num_classes, H, W, 3)``, and ``class_cnt``
+        has shape ``(num_classes,)``.
+    """
     global_sum = np.zeros((image_size, image_size, 3), dtype=np.float64)
     global_sq = np.zeros((image_size, image_size, 3), dtype=np.float64)
     class_sum = np.zeros((num_classes, image_size, image_size, 3), dtype=np.float64)
@@ -306,7 +427,14 @@ def compute_spatial_moments(
 
 
 def _phash_one(item: tuple[Path, str, str, int, int]) -> np.ndarray:
-    """Compute a 2D-DCT perceptual hash bit vector for one image."""
+    """Compute a 2D-DCT perceptual hash bit vector for a single image.
+
+    Args:
+        item: Tuple ``(data_dir, split, img_id, hash_size, highfreq_factor)``.
+
+    Returns:
+        1D uint8 binary vector of length ``hash_size ** 2``.
+    """
     data_dir, split, img_id, hash_size, highfreq_factor = item
     img_size = hash_size * highfreq_factor
     with Image.open(image_path(data_dir, split, img_id)) as im:
@@ -325,7 +453,19 @@ def compute_phash_bits(
     highfreq_factor: int = 4,
     max_workers: int | None = None,
 ) -> np.ndarray:
-    """Compute `(N, hash_size**2)` uint8 DCT perceptual hash bit vectors in parallel."""
+    """Compute 2D-DCT perceptual hash bit vectors for all images in parallel.
+
+    Args:
+        data_dir: Root directory containing the image split folder.
+        df: DataFrame containing an ``'id'`` column.
+        split: Dataset split subfolder name.
+        hash_size: Side length of the retained low-frequency DCT block (8 -> 64 bits).
+        highfreq_factor: Resampling multiplier applied before the 2D DCT.
+        max_workers: Thread pool worker count; defaults to ``min(8, cpu_count)``.
+
+    Returns:
+        Uint8 NumPy matrix of shape ``(len(df), hash_size ** 2)``.
+    """
     items = [
         (data_dir, split, row.id, hash_size, highfreq_factor)
         for row in df.itertuples(index=False)
@@ -392,7 +532,25 @@ def extract_efficientnet_embeddings(
     cache_path: Path | None = None,
     force_recompute: bool = False,
 ) -> tuple[np.ndarray, list[str]]:
-    """Extract L2-normalized 1,280-d EfficientNet-B0 GAP embeddings (with optional `.npz` cache)."""
+    """Extract L2-normalized 1,280-d EfficientNet-B0 GAP embeddings with optional caching.
+
+    Uses general-purpose ImageNet-1K EfficientNet-B0 weights with the classifier
+    replaced by an identity layer so dot products equal cosine similarities.
+
+    Args:
+        data_dir: Root directory containing the split image folder.
+        ids: Ordered sequence of image IDs to embed.
+        split: Split subfolder name containing the images.
+        image_size: Square input resolution fed to EfficientNet-B0.
+        batch_size: Inference batch size.
+        device: Optional PyTorch device string; defaults to CUDA if available.
+        cache_path: Optional ``.npz`` cache path reused when IDs match exactly.
+        force_recompute: If True, recompute embeddings even when ``cache_path`` exists.
+
+    Returns:
+        Tuple ``(embeddings, extracted_ids)`` with ``embeddings`` of shape
+        ``(len(ids), 1280)`` (float32, unit L2 norm) aligned to ``extracted_ids``.
+    """
     id_list = [str(i) for i in ids]
 
     # Reuse cached embeddings when present and aligned with the requested ID order
@@ -424,12 +582,30 @@ def extract_efficientnet_embeddings(
 
     class _ImageIdDataset(Dataset):
         def __init__(self, sample_ids: list[str]) -> None:
+            """Store the ordered image IDs to decode lazily.
+
+            Args:
+                sample_ids: Sequence of string image IDs.
+            """
             self.sample_ids = sample_ids
 
         def __len__(self) -> int:
+            """Return the number of images queued for embedding extraction.
+
+            Returns:
+                Integer length of ``self.sample_ids``.
+            """
             return len(self.sample_ids)
 
         def __getitem__(self, idx: int):
+            """Decode and preprocess one RGB image together with its ID.
+
+            Args:
+                idx: Zero-based sample index.
+
+            Returns:
+                Tuple ``(tensor, img_id)`` of normalized image tensor and ID string.
+            """
             img_id = self.sample_ids[idx]
             with Image.open(image_path(data_dir, split, img_id)) as im:
                 tensor = transform(im.convert("RGB"))
@@ -478,7 +654,18 @@ def compute_cosine_similarity_candidates(
     image_ids: Sequence[str],
     top_k: int = 5,
 ) -> tuple[np.ndarray, pd.DataFrame]:
-    """Compute pairwise cosine similarities and return unique top-k neighbor candidate pairs."""
+    """Compute pairwise cosine similarities and return unique top-k neighbor pairs.
+
+    Args:
+        embeddings: Unit-normalized 2D float matrix of shape ``(N, D)``.
+        image_ids: Sequence of ``N`` string image IDs aligned with ``embeddings``.
+        top_k: Number of nearest neighbors retained per image before deduplicating pairs.
+
+    Returns:
+        Tuple ``(similarity_matrix, cosine_pairs)`` where ``similarity_matrix`` has
+        shape ``(N, N)`` (diagonal set to ``-inf``) and ``cosine_pairs`` has columns
+        ``['id_a', 'id_b', 'cosine']`` sorted descending by cosine similarity.
+    """
     ids = np.asarray(image_ids, dtype=str)
     # Embeddings are unit-normalized, so the Gram matrix gives pairwise cosine similarities
     similarity_matrix = np.clip(embeddings @ embeddings.T, -1.0, 1.0)
@@ -512,7 +699,21 @@ def show_nearest_neighbors(
     split: str = "train",
     suptitle: str = "Cosine Similarity — Image Retrieval",
 ) -> None:
-    """Plot a query image alongside its `top_k` most similar neighbors by cosine similarity."""
+    """Plot a query image alongside its top-k nearest neighbors by cosine similarity.
+
+    Args:
+        data_dir: Root directory containing the split image folder.
+        query_idx: Zero-based row index of the query image in ``similarity_matrix``.
+        image_ids: Sequence of string image IDs aligned to ``similarity_matrix``.
+        labels_lookup: Mapping from image ID to integer class label.
+        similarity_matrix: Square pairwise cosine similarity matrix.
+        top_k: Number of nearest neighbor images to display beside the query.
+        split: Split subfolder name containing the images.
+        suptitle: Optional figure title.
+
+    Returns:
+        None.
+    """
     neighbors = np.argsort(-similarity_matrix[query_idx], kind="stable")[:top_k]
     fig, axes = plt.subplots(1, top_k + 1, figsize=(3.0 * (top_k + 1), 3.8))
     for ax, idx in zip(axes, [query_idx, *neighbors.tolist()]):
@@ -534,7 +735,14 @@ def show_nearest_neighbors(
 
 
 def _prepare_gray_small(item: tuple[Path, str, str, int]) -> np.ndarray:
-    """Convert one image to grayscale, apply mild Gaussian smoothing, and downsample for correlation."""
+    """Convert one image to mildly smoothed, downsampled grayscale for correlation.
+
+    Args:
+        item: Tuple ``(data_dir, split, img_id, corr_size)``.
+
+    Returns:
+        Float32 2D grayscale array of shape ``(corr_size, corr_size)``.
+    """
     data_dir, split, img_id, corr_size = item
     with Image.open(image_path(data_dir, split, img_id)) as im:
         gray = np.asarray(im.convert("L"), dtype=np.float32)
@@ -556,12 +764,41 @@ def verify_duplicate_candidates(
     device: str | None = None,
     max_workers: int | None = None,
 ) -> pd.DataFrame:
-    """Merge pHash and cosine candidate pairs and score each via D4-invariant Pearson pixel correlation."""
+    """Merge pHash and cosine candidates and score each via D4-invariant pixel correlation.
+
+    Evaluates all 8 dihedral (D4) rotations and flips on zero-mean unit-norm
+    downsampled grayscale images and records the maximum Pearson correlation.
+
+    Args:
+        data_dir: Root directory containing the split image folder.
+        phash_pairs: Candidate pairs DataFrame produced by pHash screening.
+        cosine_pairs: Candidate pairs DataFrame produced by cosine retrieval.
+        image_ids: Ordered sequence of all image IDs indexed by ``similarity_matrix``.
+        similarity_matrix: Pairwise embedding cosine similarity matrix.
+        phash_bits: Binary pHash matrix aligned to ``image_ids``.
+        split: Split subfolder name containing the images.
+        corr_size: Downsampled square resolution used for pixel correlation.
+        batch_size: Number of candidate pairs scored per tensor batch.
+        device: Optional PyTorch device string; defaults to CUDA if available.
+        max_workers: Thread pool worker count for image preprocessing.
+
+    Returns:
+        Candidate DataFrame sorted descending by ``pix_corr`` with provenance flags,
+        ``cosine``, ``phash_dist``, ``pix_corr``, and ``best_d4``.
+    """
     import torch
     import torch.nn.functional as F
 
     # Normalize pair column names (`id_1`/`id_2` or `id_a`/`id_b`) and canonicalize ID ordering
     def _canonical_pairs(df: pd.DataFrame) -> pd.DataFrame:
+        """Canonicalize pair columns into deduplicated lexicographically ordered ``(id_a, id_b)`` rows.
+
+        Args:
+            df: Pair DataFrame with columns ``['id_a', 'id_b']`` or ``['id_1', 'id_2']``.
+
+        Returns:
+            Deduplicated DataFrame with columns ``['id_a', 'id_b']``.
+        """
         cols = ["id_a", "id_b"] if {"id_a", "id_b"}.issubset(df.columns) else ["id_1", "id_2"]
         if len(df) == 0:
             return pd.DataFrame(columns=["id_a", "id_b"])
@@ -604,6 +841,15 @@ def verify_duplicate_candidates(
     pixel_tensor = F.normalize(pixel_tensor, p=2, dim=1).reshape(-1, corr_size, corr_size)
 
     def _apply_d4(images: torch.Tensor, t: int) -> torch.Tensor:
+        """Apply one of the 8 dihedral (D4) symmetry transforms indexed by ``t``.
+
+        Args:
+            images: Batch tensor of spatial images ``(..., H, W)``.
+            t: Symmetry index in ``0..7`` (0..3 rotations, 4..7 flipped rotations).
+
+        Returns:
+            Transformed tensor of identical shape to ``images``.
+        """
         # t = 0..3: rotations by t * 90 deg; t = 4..7: same rotations after horizontal flip
         if t >= 4:
             images = torch.flip(images, dims=(-1,))
@@ -639,16 +885,46 @@ def build_duplicate_groups(
     exact_hash_df: pd.DataFrame | None = None,
     hash_col: str = "md5",
 ) -> tuple[pd.Series, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Group verified duplicate images via Union-Find and detect label-conflicting groups."""
+    """Group verified duplicate images via Union-Find and detect label conflicts.
+
+    Assigns each connected component its lexicographically smallest image ID as
+    a stable ``group_id`` suitable for leakage-free ``StratifiedGroupKFold``.
+
+    Args:
+        train_df: Labeled training manifest with ``'id'`` and ``'label'`` columns.
+        duplicate_pairs: Verified near-duplicate pairs containing ``'id_a'`` and ``'id_b'``.
+        exact_hash_df: Optional table with exact file hashes to union first.
+        hash_col: Column name in ``exact_hash_df`` storing the file hash.
+
+    Returns:
+        Tuple ``(group_map, group_summary, duplicate_groups, conflicting_groups)``.
+    """
     parent: dict[str, str] = {str(img_id): str(img_id) for img_id in train_df["id"]}
 
     def _find(x: str) -> str:
+        """Locate the canonical root ID of node ``x`` with path compression.
+
+        Args:
+            x: String image ID to resolve.
+
+        Returns:
+            Canonical root image ID of the component containing ``x``.
+        """
         while parent[x] != x:
             parent[x] = parent[parent[x]]
             x = parent[x]
         return x
 
     def _union(a: str, b: str) -> None:
+        """Merge the connected components containing ``a`` and ``b``.
+
+        Args:
+            a: First string image ID.
+            b: Second string image ID.
+
+        Returns:
+            None.
+        """
         root_a, root_b = _find(a), _find(b)
         if root_a != root_b:
             # Canonical group ID is the lexicographically smallest image ID in the group
@@ -695,7 +971,19 @@ def cluster_embeddings_kmeans(
     seed: int = 42,
     n_init: int = 10,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Run unsupervised K-Means clustering on image embeddings and return cluster assignments and summary."""
+    """Run unsupervised K-Means clustering on image embeddings to isolate outliers.
+
+    Args:
+        embeddings: 2D float embedding matrix of shape ``(N, D)``.
+        image_ids: Sequence of ``N`` string image IDs aligned to ``embeddings``.
+        n_clusters: Number of K-Means clusters.
+        seed: Random seed passed to ``KMeans``.
+        n_init: Number of independent centroid initializations.
+
+    Returns:
+        Tuple ``(clusters_df, summary_df)`` with per-image cluster IDs and
+        per-cluster counts/percentages.
+    """
     kmeans = KMeans(n_clusters=n_clusters, random_state=seed, n_init=n_init)
     cluster_labels = kmeans.fit_predict(embeddings)
     clusters_df = pd.DataFrame({"id": [str(i) for i in image_ids], "cluster": cluster_labels.astype(int)})
@@ -719,7 +1007,19 @@ def show_cluster_samples(
     cols: int = 8,
     seed: int = 42,
 ) -> None:
-    """Plot a grid of random representative images for each cluster for visual inspection."""
+    """Plot a grid of random representative images for every K-Means cluster.
+
+    Args:
+        data_dir: Root directory containing the split image folder.
+        clusters_df: DataFrame containing ``'id'`` and ``'cluster'`` columns.
+        split: Split subfolder name containing the images.
+        samples_per_cluster: Maximum random samples displayed per cluster.
+        cols: Number of columns per cluster figure.
+        seed: Random seed for reproducible sampling.
+
+    Returns:
+        None.
+    """
     for cluster_id in sorted(clusters_df["cluster"].unique().tolist()):
         cluster_images = clusters_df[clusters_df["cluster"] == cluster_id]
         n_draw = min(samples_per_cluster, len(cluster_images))
@@ -743,7 +1043,26 @@ def create_stratified_group_folds(
     image_size: int = 256,
     seed: int = 42,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Exclude invalid/alien/exact-duplicate images and assign leakage-free StratifiedGroupKFold splits."""
+    """Build leakage-free StratifiedGroupKFold splits after global exclusions.
+
+    Excludes structurally invalid images, K-Means alien intruders, and exact-MD5
+    duplicates/conflicts globally, then partitions the retained images while
+    keeping every duplicate ``group_id`` strictly inside one fold.
+
+    Args:
+        train_manifest: Labeled training manifest containing ``'id'``, ``'label'``,
+            and ``'group_id'``.
+        train_stats: Image integrity/metadata table containing ``'readable'``,
+            ``'width'``, ``'height'``, ``'mode'``, and ``'md5'``.
+        alien_ids: Sequence of globally excluded alien/intruder image IDs.
+        n_splits: Number of cross-validation folds.
+        num_classes: Expected number of distinct target classes.
+        image_size: Expected square pixel dimension for valid RGB images.
+        seed: Random seed passed to ``StratifiedGroupKFold``.
+
+    Returns:
+        Tuple ``(folds_df, global_exclusions, fold_distribution)``.
+    """
     # 1. Exclude structurally invalid images first
     invalid_mask = (
         (~train_stats["readable"])
@@ -823,7 +1142,16 @@ def plot_fold_distribution(
     fold_distribution: pd.DataFrame,
     title: str = "Class Distribution Across Folds",
 ) -> None:
-    """Plot an annotated heatmap of sample counts per class across CV folds."""
+    """Plot an annotated heatmap of sample counts per class across CV folds.
+
+    Args:
+        fold_distribution: Crosstab DataFrame indexed by class label with one
+            column per fold (optional ``'Total'`` column is ignored).
+        title: Plot title string.
+
+    Returns:
+        None.
+    """
     data = fold_distribution.drop(columns="Total", errors="ignore")
     values = data.to_numpy()
 
@@ -847,7 +1175,14 @@ def plot_fold_distribution(
 
 
 def _noise_est_one(item: tuple[Path, str, str, float]) -> dict[str, str | float]:
-    """Estimate high-frequency noise as the std of the Gaussian high-pass residual on grayscale pixels."""
+    """Estimate high-frequency image noise from a Gaussian high-pass residual.
+
+    Args:
+        item: Tuple ``(data_dir, split, img_id, sigma)``.
+
+    Returns:
+        Dictionary ``{'id': img_id, 'noise_est': float_std}``.
+    """
     data_dir, split, img_id, sigma = item
     with Image.open(image_path(data_dir, split, img_id)) as im:
         gray = np.asarray(im.convert("L"), dtype=np.float32)
@@ -862,7 +1197,18 @@ def compute_noise_estimates(
     sigma: float = 0.8,
     max_workers: int | None = None,
 ) -> pd.DataFrame:
-    """Compute high-pass residual noise estimates in parallel for a sequence of image IDs."""
+    """Compute high-pass residual noise estimates in parallel across images.
+
+    Args:
+        data_dir: Root directory containing the split image folder.
+        ids: Sequence of string image IDs to evaluate.
+        split: Split subfolder name containing the images.
+        sigma: Gaussian smoothing standard deviation used for high-pass subtraction.
+        max_workers: Thread pool worker count; defaults to ``min(8, cpu_count)``.
+
+    Returns:
+        DataFrame with columns ``['id', 'noise_est']``.
+    """
     items = [(data_dir, split, str(img_id), sigma) for img_id in ids]
     workers = max_workers if max_workers is not None else min(8, os.cpu_count() or 4)
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -878,7 +1224,25 @@ def build_cleaning_decisions(
     noise_quantile: float = 0.95,
     brightness_quantile: float = 0.95,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Compute fold-specific train-only cleaning thresholds and flags while keeping validation folds fixed."""
+    """Compute fold-specific train-only cleaning thresholds and quality flags.
+
+    Thresholds for ``high_noise`` and ``high_brightness`` and duplicate
+    ``label_conflict`` flags are derived strictly on ``fold != f`` so fixed
+    validation folds never leak or change.
+
+    Args:
+        folds_df: Fold assignments DataFrame with ``'id'``, ``'label'``, ``'group_id'``,
+            and ``'fold'``.
+        global_exclusions: Globally excluded IDs DataFrame with ``'id'`` and ``'reason'``.
+        photometric_df: Per-image stats table containing ``'id'``, ``'brightness'``,
+            and ``'noise_est'``.
+        n_folds: Number of cross-validation folds.
+        noise_quantile: Upper quantile threshold in ``(0, 1)`` for ``high_noise``.
+        brightness_quantile: Upper quantile threshold in ``(0, 1)`` for ``high_brightness``.
+
+    Returns:
+        Tuple ``(data_quality, cleaning_thresholds, cleaning_summary)``.
+    """
     quality_records: list[dict] = [
         {
             "id": str(r.id),
@@ -988,7 +1352,31 @@ def export_cleaned_dataset(
     alien_ids: Sequence[str],
     config_params: dict,
 ) -> tuple[dict, dict]:
-    """Validate final cleaning & fold invariants, export CSV tables, and write version/summary JSONs."""
+    """Validate final cleaning invariants and export versioned CSV/JSON metadata.
+
+    Asserts partition completeness, zero group/validation leakage, and alien
+    exclusion before writing all metadata tables alongside SHA-256 checksums.
+
+    Args:
+        metadata_dir: Destination directory for exported CSV and JSON artifacts.
+        train_manifest: Full training manifest DataFrame.
+        test_df: Test index DataFrame in submission order.
+        image_stats_df: Per-image photometric and noise statistics table.
+        candidate_pairs: All screened duplicate candidate pairs.
+        duplicate_pairs: Verified near-duplicate pairs table.
+        duplicate_groups: Multi-image duplicate groups summary.
+        conflicting_groups: Subset of duplicate groups with conflicting labels.
+        global_exclusions: Globally excluded IDs and reasons.
+        folds_df: Final stratified group fold assignments.
+        data_quality: Global exclusion and fold-specific ``train_only`` flags table.
+        cleaning_thresholds: Per-fold photometric cutoff values.
+        cleaning_summary: Per-fold cleaning impact counts.
+        alien_ids: Globally excluded alien intruder IDs.
+        config_params: Hyperparameter dictionary serialized into ``data_version.json``.
+
+    Returns:
+        Tuple ``(data_config, eda_summary)`` matching the exported JSON files.
+    """
     out_dir = Path(metadata_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1085,7 +1473,16 @@ def export_cleaned_dataset(
 
 
 def get_device(prefer_cuda: bool = True) -> torch.device:
-    """Return the active PyTorch device (enabling cuDNN benchmark mode on CUDA)."""
+    """Select the active PyTorch compute device for training and inference.
+
+    Enables ``torch.backends.cudnn.benchmark`` automatically when CUDA is selected.
+
+    Args:
+        prefer_cuda: If True, use CUDA when available; otherwise force CPU.
+
+    Returns:
+        Selected ``torch.device`` (``'cuda'`` or ``'cpu'``).
+    """
     if prefer_cuda and torch.cuda.is_available():
         torch.backends.cudnn.benchmark = True
         return torch.device("cuda")
@@ -1093,7 +1490,20 @@ def get_device(prefer_cuda: bool = True) -> torch.device:
 
 
 def weights_path(models_dir: Path | str, name: str) -> Path:
-    """Return a sanitized ``.pt`` checkpoint path for ``name`` inside ``models_dir``."""
+    """Build a sanitized ``.pt`` checkpoint path for an experiment name.
+
+    Creates ``models_dir`` if it does not already exist.
+
+    Args:
+        models_dir: Destination directory for model weight files.
+        name: Human-readable experiment identifier converted into a lowercase slug.
+
+    Returns:
+        ``Path`` pointing to ``models_dir / f'{slug}.pt'``.
+
+    Raises:
+        ValueError: If ``name`` contains no alphanumeric characters.
+    """
     out_dir = Path(models_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_").lower()
@@ -1107,7 +1517,20 @@ def compute_score(
     y_pred: np.ndarray | Sequence[int],
     metric: str = "weighted_f1",
 ) -> float:
-    """Compute the monitored classification score (default: leaderboard ``weighted_f1``)."""
+    """Compute the monitored classification score for training or validation.
+
+    Args:
+        y_true: Ground-truth integer class labels.
+        y_pred: Predicted integer class labels.
+        metric: Score identifier in ``VALID_METRICS`` (``'weighted_f1'``,
+            ``'macro_f1'``, or ``'accuracy'``).
+
+    Returns:
+        Scalar float metric value in ``[0.0, 1.0]``.
+
+    Raises:
+        ValueError: If ``metric`` is not in ``VALID_METRICS``.
+    """
     if metric == "weighted_f1":
         return float(f1_score(y_true, y_pred, average="weighted", zero_division=0))
     if metric == "macro_f1":
@@ -1121,7 +1544,16 @@ def compute_classification_metrics(
     y_true: np.ndarray | Sequence[int],
     y_pred: np.ndarray | Sequence[int],
 ) -> dict[str, float]:
-    """Return Accuracy, Macro Precision/Recall/F1, and Weighted F1 without printing."""
+    """Compute a full dictionary of classification metrics without printing.
+
+    Args:
+        y_true: Ground-truth integer class labels.
+        y_pred: Predicted integer class labels.
+
+    Returns:
+        Dictionary containing ``accuracy``, ``precision_macro``, ``recall_macro``,
+        ``f1_macro``, and ``f1_weighted``.
+    """
     return {
         "accuracy": float(accuracy_score(y_true, y_pred)),
         "precision_macro": float(precision_score(y_true, y_pred, average="macro", zero_division=0)),
@@ -1132,7 +1564,19 @@ def compute_classification_metrics(
 
 
 def _unpack_labeled_batch(batch: tuple) -> tuple[torch.Tensor, torch.Tensor]:
-    """Extract ``(images, labels)`` from either ``(x, y)`` or ``(x, y, ids)`` batches."""
+    """Extract ``(images, labels)`` from a labeled DataLoader batch tuple.
+
+    Supports both standard ``(x, y)`` batches and OOF ``(x, y, ids)`` batches.
+
+    Args:
+        batch: Tuple yielded by a labeled PyTorch ``DataLoader``.
+
+    Returns:
+        Tuple ``(images, labels)`` of batch tensors.
+
+    Raises:
+        ValueError: If ``batch`` contains fewer than two elements.
+    """
     if len(batch) < 2:
         raise ValueError(f"Expected labeled batch of length >= 2; got {len(batch)}.")
     return batch[0], batch[1]
@@ -1145,7 +1589,24 @@ def plot_history(
     save_path: Path | str | None = None,
     show: bool = True,
 ) -> None:
-    """Plot training and validation loss and monitored metric curves, marking ``best_epoch``."""
+    """Plot training and validation loss and monitored metric curves.
+
+    Draws a dashed vertical marker at ``history['best_epoch']`` when present and
+    optionally saves the figure to disk for headless runs.
+
+    Args:
+        history: Training history dictionary returned by ``fit()``.
+        max_epochs: Optional upper x-axis limit (clamped to at least 2).
+        title: Optional figure super-title.
+        save_path: Optional file path where the rendered PNG is saved.
+        show: If True, call ``plt.show()``; otherwise close the figure quietly.
+
+    Returns:
+        None.
+
+    Raises:
+        ValueError: If ``history`` contains no ``'train_*'`` series.
+    """
     metrics = [key.removeprefix("train_") for key in history if key.startswith("train_")]
     if not metrics:
         raise ValueError("History dictionary does not contain any 'train_*' series.")
@@ -1196,7 +1657,25 @@ def train_one_epoch(
     max_grad_norm: float | None = None,
     max_batches: int | None = None,
 ) -> tuple[float, float]:
-    """Run one training epoch with CUDA mixed precision; return ``(mean_loss, score)``."""
+    """Run one training epoch with CUDA mixed precision and optional gradient clipping.
+
+    Args:
+        model: PyTorch classifier switched into ``.train()`` mode.
+        loader: Labeled training ``DataLoader``.
+        criterion: Loss module accepting ``(logits, targets)``.
+        optimizer: Optimizer updating trainable parameters.
+        scaler: ``torch.amp.GradScaler`` (active only when ``device.type == 'cuda'``).
+        device: Target compute device.
+        metric: Classification score key in ``VALID_METRICS``.
+        max_grad_norm: Optional global gradient norm cap applied after unscaling.
+        max_batches: Optional batch cap for quick dry runs.
+
+    Returns:
+        Tuple ``(mean_loss, score)`` computed over all processed samples.
+
+    Raises:
+        ValueError: If ``loader`` yields zero samples.
+    """
     model.train()
     use_amp = device.type == "cuda"
     non_blocking = use_amp
@@ -1246,7 +1725,22 @@ def evaluate(
     metric: str = "weighted_f1",
     max_batches: int | None = None,
 ) -> tuple[float, float]:
-    """Evaluate ``model`` on ``loader`` without gradients; return ``(mean_loss, score)``."""
+    """Evaluate a model on a labeled loader without computing gradients.
+
+    Args:
+        model: PyTorch classifier switched into ``.eval()`` mode.
+        loader: Labeled validation/evaluation ``DataLoader``.
+        criterion: Loss module accepting ``(logits, targets)``.
+        device: Target compute device.
+        metric: Classification score key in ``VALID_METRICS``.
+        max_batches: Optional batch cap for quick dry runs.
+
+    Returns:
+        Tuple ``(mean_loss, score)`` computed over all evaluated samples.
+
+    Raises:
+        ValueError: If ``loader`` yields zero samples.
+    """
     model.eval()
     use_amp = device.type == "cuda"
     non_blocking = use_amp
@@ -1418,7 +1912,20 @@ def fit(
 def _unpack_inference_batch(
     batch: object,
 ) -> tuple[torch.Tensor, torch.Tensor | None, list[str] | None]:
-    """Unpack ``(x)``, ``(x, y)``, ``(x, ids)``, or ``(x, y, ids)`` from a DataLoader batch."""
+    """Unpack images alongside optional labels and string IDs from a DataLoader batch.
+
+    Supports ``x``, ``(x,)``, ``(x, y)``, ``(x, ids)``, and ``(x, y, ids)`` batch
+    structures produced by ``StarImageDataset``.
+
+    Args:
+        batch: Raw tensor or tuple/list yielded by a PyTorch ``DataLoader``.
+
+    Returns:
+        Tuple ``(images, labels_or_none, ids_or_none)``.
+
+    Raises:
+        ValueError: If ``batch`` has an unsupported container type or tuple length.
+    """
     if isinstance(batch, torch.Tensor):
         return batch, None, None
     if not isinstance(batch, (tuple, list)):
@@ -1506,7 +2013,21 @@ def predict(
     tta_mode: str = "none",
     max_batches: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(y_true, y_pred)`` NumPy arrays for every sample in a labeled DataLoader."""
+    """Return ground-truth and predicted class labels for a labeled DataLoader.
+
+    Args:
+        model: Trained PyTorch classifier or ``Ensemble``.
+        loader: Labeled ``DataLoader`` yielding ``(x, y)`` or ``(x, y, ids)``.
+        device: Target compute device.
+        tta_mode: Deterministic TTA preset forwarded to ``predict_proba()``.
+        max_batches: Optional batch cap for dry runs.
+
+    Returns:
+        Tuple ``(y_true, y_pred)`` of 1D int64 NumPy arrays.
+
+    Raises:
+        ValueError: If ``loader`` does not yield ground-truth labels.
+    """
     result = predict_proba(model, loader, device, tta_mode=tta_mode, max_batches=max_batches)
     if result["labels"] is None:
         raise ValueError("predict() requires a labeled DataLoader; use predict_proba() for unlabeled test data.")
@@ -1521,7 +2042,19 @@ def evaluate_tta_modes(
     metric: str = "weighted_f1",
     max_batches: int | None = None,
 ) -> pd.Series:
-    """Evaluate a sequence of deterministic TTA modes on a labeled loader and return scores."""
+    """Benchmark deterministic TTA presets on a labeled validation DataLoader.
+
+    Args:
+        model: Trained PyTorch classifier or ``Ensemble``.
+        loader: Labeled validation ``DataLoader``.
+        device: Target compute device.
+        modes: Sequence of TTA preset names in ``VALID_TTA_MODES``.
+        metric: Monitored evaluation score key in ``VALID_METRICS``.
+        max_batches: Optional batch cap for quick tests.
+
+    Returns:
+        ``pd.Series`` indexed by TTA mode containing validation scores.
+    """
     scores: dict[str, float] = {}
     for mode in modes:
         y_true, y_pred = predict(model, loader, device, tta_mode=mode, max_batches=max_batches)
@@ -1536,7 +2069,18 @@ def save_checkpoint(
     metrics: dict | None = None,
     history: dict | None = None,
 ) -> Path:
-    """Save CPU ``state_dict`` together with model config, metrics, and training history."""
+    """Persist CPU model weights alongside run configuration, metrics, and history.
+
+    Args:
+        path: Output ``.pt`` file path (parent directories are created automatically).
+        model: Trained PyTorch model whose ``state_dict`` is saved on CPU.
+        config: Optional dictionary of model/data/normalization hyperparameters.
+        metrics: Optional dictionary of evaluation metrics.
+        history: Optional training history dictionary returned by ``fit()``.
+
+    Returns:
+        Resolved ``Path`` of the saved checkpoint file.
+    """
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cpu_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
@@ -1556,7 +2100,18 @@ def load_checkpoint(
     device: torch.device | str = "cpu",
     strict: bool = True,
 ) -> dict:
-    """Load a checkpoint saved by ``save_checkpoint()`` (or a raw ``state_dict``) and optionally apply it."""
+    """Load a structured checkpoint or raw ``state_dict`` and optionally apply it.
+
+    Args:
+        path: Path to a ``.pt`` file created by ``save_checkpoint()`` or ``torch.save()``.
+        model: Optional instantiated model into which weights are loaded in place.
+        device: Target map location passed to ``torch.load()``.
+        strict: Forwarded to ``model.load_state_dict()``.
+
+    Returns:
+        Normalized payload dictionary with keys ``state_dict``, ``config``,
+        ``metrics``, and ``history``.
+    """
     ckpt = torch.load(Path(path), map_location=device, weights_only=False)
     if isinstance(ckpt, dict) and "state_dict" in ckpt:
         payload = ckpt
@@ -1576,7 +2131,23 @@ def record_gradients(
     every: int = 5,
     max_values: int = 10_000,
 ) -> None:
-    """Append a subsampled gradient snapshot per layer on epoch 1 and every ``every`` epochs."""
+    """Record subsampled finite gradient snapshots per layer for diagnostic histograms.
+
+    Designed for use inside ``fit(..., callback=...)``; records on epoch 1 and
+    every ``every`` epochs thereafter, skipping frozen layers without gradients.
+
+    Args:
+        model: Model whose current ``param.grad`` tensors are sampled.
+        record: Mutable dictionary populated with ``'epochs'`` and ``'gradients'``.
+        epoch: Current 1-based training epoch index.
+        layers: Optional mapping from layer/stage display names to ``nn.Module``
+            objects (e.g., from ``stage_layers(model)``).
+        every: Recording stride in epochs (epoch 1 is always recorded).
+        max_values: Maximum gradient scalars retained per layer per snapshot.
+
+    Returns:
+        None. Updates ``record`` in place.
+    """
     if epoch > 1 and epoch % every != 0:
         return
 
@@ -1603,7 +2174,21 @@ def plot_gradient_histograms(
     save_path: Path | str | None = None,
     show: bool = True,
 ) -> None:
-    """Plot stacked ridge histograms of per-layer gradients across recorded epochs (oldest at back)."""
+    """Plot stacked ridge histograms of layer gradients over recorded epochs.
+
+    Renders smoothed Gaussian-convolved gradient densities per layer from oldest
+    epoch (top/back) to newest epoch (bottom/front) in pure matplotlib.
+
+    Args:
+        tensors: Mapping from layer/stage name to list of 1D gradient NumPy arrays.
+        epochs: Sequence of epoch numbers corresponding to the recorded snapshots.
+        columns: Maximum number of subplot panels per row.
+        save_path: Optional file path where the rendered PNG is saved.
+        show: If True, display via ``plt.show()``; otherwise close the figure.
+
+    Returns:
+        None.
+    """
     if not tensors:
         print("No recorded gradients to plot.")
         return
@@ -1676,7 +2261,20 @@ def compare_experiments(
     histories: dict[str, dict],
     metric: str = "weighted_f1",
 ) -> pd.DataFrame:
-    """Build a side-by-side summary table comparing trained experiments (e.g., 3 modes)."""
+    """Build a side-by-side summary table comparing multiple training experiments.
+
+    Args:
+        models: Mapping from experiment label to trained PyTorch model.
+        histories: Mapping from experiment label to history dict returned by ``fit()``.
+        metric: Monitored validation metric key in ``VALID_METRICS``.
+
+    Returns:
+        DataFrame indexed by experiment name with trainable parameter count,
+        epochs run, best epoch, runtime in minutes, and peak validation score.
+
+    Raises:
+        KeyError: If any history dict lacks ``f'val_{metric}'``.
+    """
     val_col = f"Validation {METRIC_LABELS.get(metric, metric)}"
     rows: list[dict] = []
     for name, history in histories.items():
@@ -1709,7 +2307,25 @@ def plot_experiment_comparison(
     save_path: Path | str | None = None,
     show: bool = True,
 ) -> None:
-    """Overlay validation loss and monitored metric curves across multiple experiments."""
+    """Overlay validation loss and monitored metric curves across experiments.
+
+    When ``offset_fine_tuning=True`` and both transfer-learning and fine-tuning
+    entries exist, shifts fine-tuning epochs to begin right after transfer learning.
+
+    Args:
+        histories: Mapping from experiment label to history dict returned by ``fit()``.
+        metric: Monitored metric key in ``VALID_METRICS``.
+        offset_fine_tuning: Whether to plot fine-tuning sequentially after transfer learning.
+        title: Optional figure super-title.
+        save_path: Optional file path where the rendered PNG is saved.
+        show: If True, display via ``plt.show()``; otherwise close the figure.
+
+    Returns:
+        None.
+
+    Raises:
+        ValueError: If ``histories`` is empty.
+    """
     if not histories:
         raise ValueError("histories dictionary must be non-empty.")
 
@@ -1752,7 +2368,19 @@ def top_confusion_pairs(
     class_names: Sequence[str] | None = None,
     top_k: int = 10,
 ) -> pd.DataFrame:
-    """Return a DataFrame of the ``top_k`` most frequent off-diagonal misclassifications."""
+    """Extract the most frequent off-diagonal misclassifications from predictions.
+
+    Args:
+        y_true: Ground-truth integer class labels.
+        y_pred: Predicted integer class labels.
+        num_classes: Total number of classes.
+        class_names: Optional display names aligned to ``0..num_classes-1``.
+        top_k: Maximum number of top confusion pairs to return.
+
+    Returns:
+        DataFrame with columns ``['true_class', 'predicted_class', 'count',
+        'pct_of_true_class']`` sorted descending by misclassification count.
+    """
     labels = list(range(num_classes))
     names = [str(n) for n in class_names] if class_names is not None else [f"Class {c}" for c in labels]
     cm = confusion_matrix(y_true, y_pred, labels=labels)
