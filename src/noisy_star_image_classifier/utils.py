@@ -30,6 +30,7 @@ from sklearn.cluster import KMeans
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
 from sklearn.model_selection import StratifiedGroupKFold
 from torch import nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 PALETTE: list[str] = [
@@ -2984,6 +2985,248 @@ def plot_most_confident_mistakes(
     if suptitle:
         fig.suptitle(suptitle, fontsize=13, y=1.01)
     plt.tight_layout()
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Grad-CAM explainability and spatial attention visualization
+# ---------------------------------------------------------------------------
+
+
+def scale_maps(
+    maps: torch.Tensor,
+    size: tuple[int, int],
+) -> torch.Tensor:
+    """Upsample spatial activation maps and normalize positive activations to ``[0, 1]``.
+
+    Args:
+        maps: 4D tensor of shape ``(B, 1, h, w)`` containing raw spatial heatmaps.
+        size: Target ``(H, W)`` output spatial resolution.
+
+    Returns:
+        Detached CPU float32 tensor of shape ``(B, H, W)`` scaled per image into ``[0, 1]``.
+    """
+    upsampled = F.interpolate(maps.float(), size=size, mode="bilinear", align_corners=False)
+    positive = F.relu(upsampled)[:, 0]
+    denom = positive.amax(dim=(1, 2), keepdim=True) + 1e-8
+    return (positive / denom).detach().cpu()
+
+
+def default_gradcam_layers(model: nn.Module) -> dict[str, nn.Module]:
+    """Select an informative progression of intermediate-to-final spatial layers for Grad-CAM.
+
+    Chooses architecture-appropriate semantic stages for ``densenet161``,
+    ``efficientnet_v2_m``, and ``convnext_base`` (or evenly spaced stages for any
+    other model exposing ``model.backbone.features``).
+
+    Args:
+        model: ``StarClassifier`` (or compatible module with ``backbone.features``).
+
+    Returns:
+        Ordered dictionary mapping human-readable stage labels to ``nn.Module`` layers,
+        ending with the final spatial feature stage.
+
+    Raises:
+        ValueError: If ``model`` does not expose ``backbone.features``.
+    """
+    backbone = getattr(model, "backbone", None)
+    features = getattr(backbone, "features", None) if backbone is not None else None
+    if features is None:
+        raise ValueError("default_gradcam_layers() expects a model exposing `model.backbone.features`.")
+
+    name = getattr(model, "backbone_name", "")
+    named_stages = list(features.named_children())
+
+    if name == "densenet161":
+        indices = [4, 6, 8, 10, 11]
+    elif name == "efficientnet_v2_m":
+        indices = [3, 4, 5, 6, 7, 8]
+    elif name == "convnext_base":
+        indices = [1, 3, 5, 7]
+    else:
+        n_stages = len(named_stages)
+        indices = sorted(
+            {int(round(i)) for i in np.linspace(max(0, n_stages // 3), n_stages - 1, min(5, n_stages))}
+        )
+
+    selected: dict[str, nn.Module] = {}
+    for idx in indices:
+        if 0 <= idx < len(named_stages):
+            child_name, mod = named_stages[idx]
+            label = f"Stage {idx}" if child_name.isdigit() else f"Stage {idx} ({child_name})"
+            selected[label] = mod
+    return selected
+
+
+def grad_cam(
+    model: nn.Module,
+    x: torch.Tensor,
+    layer: nn.Module,
+    classes: int | Sequence[int] | torch.Tensor,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Compute positive Grad-CAM heatmaps for ``layer`` across a batch of images.
+
+    Safely clones hooked activations and registers a tensor gradient hook so
+    backbones containing in-place activations (such as DenseNet's ``F.relu(...,
+    inplace=True)``) and frozen transfer-learning stages compute exact gradients
+    without side effects.
+
+    Args:
+        model: Trained classification model evaluated in ``.eval()`` mode.
+        x: Normalized input image batch of shape ``(B, 3, H, W)``.
+        layer: Target convolutional/feature ``nn.Module`` whose spatial output is hooked.
+        classes: Single target class index (broadcast across batch) or length-``B``
+            sequence/tensor of target class indices.
+        device: Optional target device; defaults to the device of ``model``'s parameters.
+
+    Returns:
+        CPU float32 heatmap tensor of shape ``(B, H, W)`` normalized per image to ``[0, 1]``.
+
+    Raises:
+        RuntimeError: If the hooked layer did not produce a 4D spatial activation tensor
+            or did not receive gradients during backpropagation.
+    """
+    target_device = device if device is not None else next(model.parameters()).device
+    model.eval()
+
+    stored: dict[str, torch.Tensor] = {}
+
+    def _forward_hook(_module: nn.Module, _inputs: tuple, output: torch.Tensor) -> None:
+        """Capture cloned spatial activations and register a backward gradient hook.
+
+        Args:
+            _module: Hooked PyTorch layer (unused).
+            _inputs: Input tensors to the hooked layer (unused).
+            output: Forward activation tensor emitted by ``layer``.
+
+        Returns:
+            None.
+        """
+        stored["activations"] = output.detach().clone()
+
+        def _grad_hook(grad: torch.Tensor) -> None:
+            """Store a detached clone of the gradient flowing into ``output``.
+
+            Args:
+                grad: Backpropagated gradient tensor matching ``output``.
+
+            Returns:
+                None.
+            """
+            stored["gradients"] = grad.detach().clone()
+
+        output.register_hook(_grad_hook)
+
+    handle = layer.register_forward_hook(_forward_hook)
+    try:
+        with torch.enable_grad():
+            x_in = x.detach().to(target_device).requires_grad_(True)
+            logits = model(x_in)
+
+            if isinstance(classes, int):
+                class_idx = torch.full((x_in.size(0),), classes, dtype=torch.long, device=target_device)
+            else:
+                class_idx = torch.as_tensor(classes, dtype=torch.long, device=target_device)
+                if class_idx.ndim == 0:
+                    class_idx = class_idx.expand(x_in.size(0))
+
+            batch_idx = torch.arange(x_in.size(0), device=target_device)
+            target_logits = logits[batch_idx, class_idx].sum()
+            model.zero_grad(set_to_none=True)
+            target_logits.backward()
+    finally:
+        handle.remove()
+        model.zero_grad(set_to_none=True)
+
+    if "activations" not in stored or "gradients" not in stored:
+        raise RuntimeError("Grad-CAM failed to capture activations or gradients on the target layer.")
+
+    activations = stored["activations"].float()
+    gradients = stored["gradients"].float()
+    if activations.ndim != 4:
+        raise RuntimeError(
+            f"Grad-CAM requires a 4D (B, C, h, w) feature map; got shape {tuple(activations.shape)}."
+        )
+
+    alphas = gradients.mean(dim=(2, 3), keepdim=True)
+    raw_cam = (alphas * activations).sum(dim=1, keepdim=True)
+    return scale_maps(raw_cam, size=(x.shape[-2], x.shape[-1]))
+
+
+def show_cam_overlays(
+    raw_images: Sequence[np.ndarray],
+    map_rows: Sequence[torch.Tensor | np.ndarray],
+    row_titles: Sequence[str],
+    column_titles: Sequence[str] | None = None,
+    cmap: str = "inferno",
+    alpha: float = 0.58,
+    suptitle: str | None = None,
+    save_path: Path | str | None = None,
+    show: bool = True,
+) -> None:
+    """Plot original RGB images in row 0 followed by heatmap overlays for each map row.
+
+    Args:
+        raw_images: Sequence of ``N`` uint8 or float ``(H, W, 3)`` RGB images.
+        map_rows: Sequence of ``R`` heatmap batches, each of shape ``(N, H, W)`` in ``[0, 1]``.
+        row_titles: Sequence of ``R`` y-axis row titles matching ``map_rows``.
+        column_titles: Optional sequence of ``N`` column header titles.
+        cmap: Matplotlib colormap name used for the heatmap overlay.
+        alpha: Overlay opacity in ``[0, 1]``.
+        suptitle: Optional figure super-title.
+        save_path: Optional file path where the rendered PNG is saved.
+        show: If True, display via ``plt.show()``; otherwise close the figure quietly.
+
+    Returns:
+        None.
+
+    Raises:
+        ValueError: If ``raw_images`` or ``map_rows`` is empty or counts mismatch.
+    """
+    n_cols = len(raw_images)
+    n_map_rows = len(map_rows)
+    if n_cols == 0 or n_map_rows == 0:
+        raise ValueError("show_cam_overlays() requires non-empty `raw_images` and `map_rows`.")
+    if len(row_titles) != n_map_rows:
+        raise ValueError(
+            f"Length of row_titles ({len(row_titles)}) must match map_rows ({n_map_rows})."
+        )
+
+    fig, axes = plt.subplots(
+        n_map_rows + 1,
+        n_cols,
+        figsize=(3.2 * n_cols + 1.0, 3.2 * (n_map_rows + 1)),
+        squeeze=False,
+    )
+    im_handle = None
+    for j, img in enumerate(raw_images):
+        axes[0, j].imshow(img)
+        if column_titles is not None:
+            axes[0, j].set_title(column_titles[j], fontsize=9.5)
+        for r, maps in enumerate(map_rows, start=1):
+            m_arr = maps.detach().cpu().numpy() if isinstance(maps, torch.Tensor) else np.asarray(maps)
+            axes[r, j].imshow(img)
+            im_handle = axes[r, j].imshow(m_arr[j], cmap=cmap, alpha=alpha, vmin=0.0, vmax=1.0)
+
+    for r, title in enumerate(["Image", *row_titles]):
+        axes[r, 0].set_ylabel(title, fontsize=10.5)
+    for ax in axes.flat:
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.grid(False)
+
+    if im_handle is not None:
+        fig.colorbar(im_handle, ax=axes.ravel().tolist(), shrink=0.65, label="Grad-CAM intensity (scaled)")
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=13, y=1.01)
     if save_path is not None:
         out_path = Path(save_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
