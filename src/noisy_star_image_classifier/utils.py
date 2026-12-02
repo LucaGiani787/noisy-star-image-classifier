@@ -2860,3 +2860,135 @@ def summarize_errors_by_quality(
             }
         )
     return pd.DataFrame(rows).set_index("slice")
+
+
+def find_most_confident_mistakes(
+    oof_df: pd.DataFrame,
+    num_classes: int = 10,
+    top_k: int = 16,
+    metadata_dir: Path | str | None = None,
+) -> pd.DataFrame:
+    """Rank misclassified OOF predictions by highest predicted-class confidence.
+
+    Helps uncover mislabeled examples, label-conflicting near-duplicates, and
+    systematic visual confusions by surfacing high-confidence model disagreements.
+
+    Args:
+        oof_df: OOF predictions table containing ``'id'``, ``'label'``, ``'pred'``,
+            and probability columns ``'prob_0' .. f'prob_{num_classes - 1}'``.
+        num_classes: Number of target classes.
+        top_k: Maximum number of top confident mistakes to return.
+        metadata_dir: Optional metadata directory used to attach photometric stats
+            and quality flags (``is_high_noise``, ``is_high_brightness``,
+            ``is_label_conflict``).
+
+    Returns:
+        DataFrame of up to ``top_k`` misclassified rows sorted descending by
+        ``pred_confidence``, including ``true_confidence`` and ``confidence_margin``.
+
+    Raises:
+        ValueError: If required columns are missing from ``oof_df``.
+    """
+    prob_cols = [f"prob_{c}" for c in range(num_classes)]
+    required = {"id", "label", "pred", *prob_cols}
+    missing = required - set(oof_df.columns)
+    if missing:
+        raise ValueError(f"oof_df is missing required column(s): {sorted(missing)}.")
+
+    work = oof_df.copy()
+    work["id"] = work["id"].astype(str)
+    probs = work[prob_cols].to_numpy(dtype=np.float32)
+    labels = work["label"].astype(int).to_numpy()
+    preds = work["pred"].astype(int).to_numpy()
+    row_idx = np.arange(len(work))
+
+    work["pred_confidence"] = probs[row_idx, preds]
+    work["true_confidence"] = probs[row_idx, labels]
+    work["confidence_margin"] = work["pred_confidence"] - work["true_confidence"]
+
+    mistakes = work[preds != labels].copy()
+    if metadata_dir is not None and len(mistakes) > 0:
+        mistakes = _annotate_oof_with_quality(mistakes, metadata_dir=metadata_dir)
+
+    mistakes = (
+        mistakes.sort_values(
+            ["pred_confidence", "confidence_margin"],
+            ascending=[False, False],
+            kind="mergesort",
+        )
+        .head(top_k)
+        .reset_index(drop=True)
+    )
+    return mistakes
+
+
+def plot_most_confident_mistakes(
+    data_dir: Path | str,
+    mistakes_df: pd.DataFrame,
+    split: str = "train",
+    cols: int = 4,
+    figsize_per_tile: float = 3.0,
+    suptitle: str = "Most Confident Mistakes (OOF Validation)",
+    save_path: Path | str | None = None,
+    show: bool = True,
+) -> None:
+    """Render a grid of top high-confidence misclassifications with quality tags.
+
+    Args:
+        data_dir: Root directory containing the split PNG subfolder.
+        mistakes_df: DataFrame returned by ``find_most_confident_mistakes()``.
+        split: Split subfolder name (``'train'`` for OOF validation images).
+        cols: Number of image columns per row.
+        figsize_per_tile: Side length in inches allocated to each tile.
+        suptitle: Figure title displayed above the grid.
+        save_path: Optional PNG destination path.
+        show: If True, display via ``plt.show()``; otherwise close the figure.
+
+    Returns:
+        None.
+    """
+    n = len(mistakes_df)
+    if n == 0:
+        print("No misclassified samples to display.")
+        return
+
+    rows = int(np.ceil(n / cols))
+    fig, axes = plt.subplots(
+        rows,
+        cols,
+        figsize=(figsize_per_tile * cols, (figsize_per_tile + 0.45) * rows),
+        squeeze=False,
+    )
+    for ax in axes.flat[n:]:
+        ax.axis("off")
+
+    root = Path(data_dir)
+    for ax, rec in zip(axes.flat, mistakes_df.itertuples(index=False)):
+        ax.imshow(load_rgb(root, split, str(rec.id)))
+        tags: list[str] = []
+        if getattr(rec, "is_label_conflict", False):
+            tags.append("conflict")
+        if getattr(rec, "is_high_noise", False):
+            tags.append("noise")
+        if getattr(rec, "is_high_brightness", False):
+            tags.append("bright")
+        tag_str = f" [{', '.join(tags)}]" if tags else ""
+        ax.set_title(
+            f"{rec.id}{tag_str}\nTrue {rec.label} ({rec.true_confidence:.2f}) -> "
+            f"Pred {rec.pred} ({rec.pred_confidence:.2f})",
+            fontsize=8.5,
+            color=PALETTE[7],
+        )
+        ax.axis("off")
+
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=13, y=1.01)
+    plt.tight_layout()
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
