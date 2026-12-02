@@ -3235,3 +3235,86 @@ def show_cam_overlays(
         plt.show()
     else:
         plt.close(fig)
+
+
+def plot_attention_masks(
+    raw_images: Sequence[np.ndarray],
+    heatmaps: torch.Tensor | np.ndarray,
+    titles: Sequence[str] | None = None,
+    title_colors: Sequence[str] | None = None,
+    threshold: float = 0.5,
+    cols: int = 4,
+    suptitle: str | None = None,
+    save_path: Path | str | None = None,
+    show: bool = True,
+) -> None:
+    """Overlay thresholded Grad-CAM attention masks and contours onto RGB star images.
+
+    Highlights spatial regions where the normalized heatmap meets or exceeds
+    ``threshold`` so border shortcuts or background-noise focus are immediately visible.
+
+    Args:
+        raw_images: Sequence of ``N`` uint8 or float ``(H, W, 3)`` RGB images.
+        heatmaps: Batch of normalized ``[0, 1]`` heatmaps of shape ``(N, H, W)``.
+        titles: Optional per-tile titles aligned with ``raw_images``.
+        title_colors: Optional per-tile title text colors (e.g., red for errors).
+        threshold: Cutoff in ``(0.0, 1.0)`` defining the high-attention binary mask.
+        cols: Maximum number of columns per row.
+        suptitle: Optional figure super-title.
+        save_path: Optional file path where the rendered PNG is saved.
+        show: If True, display via ``plt.show()``; otherwise close the figure quietly.
+
+    Returns:
+        None.
+
+    Raises:
+        ValueError: If ``raw_images`` is empty, ``threshold`` is outside ``(0, 1)``,
+            or heatmap batch size mismatches ``len(raw_images)``.
+    """
+    n = len(raw_images)
+    if n == 0:
+        raise ValueError("plot_attention_masks() requires at least one image.")
+    if not 0.0 < threshold < 1.0:
+        raise ValueError(f"threshold must lie strictly in (0.0, 1.0); got {threshold}.")
+
+    h_arr = heatmaps.detach().cpu().numpy() if isinstance(heatmaps, torch.Tensor) else np.asarray(heatmaps)
+    if h_arr.ndim != 3 or h_arr.shape[0] != n:
+        raise ValueError(
+            f"Expected heatmaps of shape ({n}, H, W); got {tuple(h_arr.shape)}."
+        )
+
+    n_cols = min(cols, n)
+    n_rows = int(np.ceil(n / n_cols))
+    fig, axes = plt.subplots(
+        n_rows,
+        n_cols,
+        figsize=(3.6 * n_cols, 3.8 * n_rows),
+        squeeze=False,
+    )
+    for ax in axes.flat[n:]:
+        ax.axis("off")
+
+    for i, (ax, img) in enumerate(zip(axes.flat, raw_images)):
+        mask = h_arr[i] >= threshold
+        ax.imshow(img)
+        if mask.any():
+            masked_overlay = np.ma.masked_where(~mask, mask.astype(np.float32))
+            ax.imshow(masked_overlay, cmap="autumn", alpha=0.45, vmin=0.0, vmax=1.0)
+        if mask.any() and not mask.all():
+            ax.contour(mask.astype(np.float32), levels=[0.5], colors=PALETTE[2], linewidths=2.0)
+        if titles is not None:
+            color = title_colors[i] if title_colors is not None else "black"
+            ax.set_title(titles[i], fontsize=9.5, color=color)
+        ax.axis("off")
+
+    if suptitle:
+        fig.suptitle(suptitle, fontsize=13, y=1.01)
+    plt.tight_layout()
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
