@@ -102,3 +102,52 @@ test_loader = create_test_dataloader(
 Only the `332` alien intruders are **globally excluded** in `notebooks/eda.ipynb` before building `folds.csv`. The `train_only` quality issues — `high_noise` (top 5% per fold, `NOISE_QUANTILE = 0.95`), `high_brightness` (top 5% per fold, `BRIGHTNESS_QUANTILE = 0.95`), and `label_conflict` — are **only flagged** in `data_quality.csv` during EDA. The actual cut happens only when you pass them via `exclude_issues` to `load_fold_split()` or `create_fold_dataloaders()`, which filters `train_df` alone while leaving `folds.csv` and every validation fold strictly fixed (enabling all three removes ~10.9%–11.1% of each training fold and 0% of validation). To cut a larger percentage, adjust `NOISE_QUANTILE` / `BRIGHTNESS_QUANTILE` in Section 12.1 of `notebooks/eda.ipynb` and re-run Sections 12.1–12.2 (`export_cleaned_dataset()`).
 
 > **Avoid double filtering:** Do not remove `high_noise` or `high_brightness` globally before regenerating `folds.csv` while still passing them in `exclude_issues`. Because `build_cleaning_decisions()` flags a relative top-5% quantile of *whatever remains*, combining global removal with `exclude_issues` silently cuts a second 5% slice (and global removal also strips noisy/bright stars from validation, making CV scores optimistic and non-comparable to the `3,996`-image split). If you ever regenerate `folds.csv`, always regenerate `data_quality.csv` alongside it so fold-specific flags stay aligned with the new validation splits.
+
+---
+
+## Model Architectures & Training Pipeline
+
+`src/noisy_star_image_classifier/model.py`, `src/noisy_star_image_classifier/utils.py`, and `scripts/train.py` implement the configurable 3-regime modeling and cross-validation pipeline for both interactive per-backbone notebooks and CLI runs:
+
+1. **Supported General-Purpose Backbones (`model.py`)** — `StarClassifier` wraps three general-purpose ImageNet-1K `torchvision` architectures with architecture-safe classifier heads, stage-level freezing (`set_trainable_stages`), `.train()` overrides keeping frozen stages and optional `BatchNorm2d` layers in `.eval()`, differential `parameter_groups()`, `stage_layers()`, and probability/logit `Ensemble`:
+   - `densenet161` (`12` feature stages, `26.5M` params)
+   - `efficientnet_v2_m` (`9` feature stages, `52.9M` params)
+   - `convnext_base` (`8` feature stages, `87.6M` params; preserves `LayerNorm2d` + `Flatten`)
+2. **Three Training Regimes (`build_star_model()`)** — Every supported backbone can be trained in three modes:
+   - `from_scratch`: random initialization with all stages and BatchNorm active.
+   - `transfer_learning`: ImageNet-1K pretrained backbone frozen (`trainable_stages=0`), training only the 10-class head.
+   - `fine_tuning`: warm-started from transfer learning (or a saved checkpoint), unfreezing the last `fine_tuned_stages` stages with `freeze_batch_norm=True` by default.
+3. **Training Engine, TTA & Diagnostics (`utils.py`)** — `train_one_epoch()`, `evaluate()`, and `fit()` run CUDA mixed precision (`torch.autocast` + `GradScaler`, auto-disabled on CPU), monitor a configurable metric (`weighted_f1` default, plus `macro_f1` and `accuracy`), step optional LR schedulers, restore best weights on early stopping, and support live notebook curves (`plot_history()`). `predict_proba()` / `evaluate_tta_modes()` run AMP-safe inference with deterministic TTA (`none`, `mirror`, `flips`, `rot90`, `d4`), `save_checkpoint()` / `load_checkpoint()` persist full run metadata, and `record_gradients()` / `plot_gradient_histograms()`, `compare_experiments()`, `plot_experiment_comparison()`, and `top_confusion_pairs()` support notebook diagnostics.
+4. **Configurable CV Training CLI (`scripts/train.py`)** — Runs any backbone in `from_scratch`, `transfer_learning`, `fine_tuning`, or `all` mode across 1 or 5 folds and exports checkpoints (`fold_{f}_{mode}.pt`, `fold_{f}_best.pt`), learning curves, mode comparison tables/plots, `oof_predictions.csv`, and `run_summary.json` into `models/<run_name>/`.
+
+```bash
+# Example: run all 3 modes on Fold 0 with EfficientNetV2-M
+uv run python scripts/train.py \
+  --backbone efficientnet_v2_m \
+  --mode all \
+  --folds 0 \
+  --epochs 100 \
+  --lr 1e-3 \
+  --ft-lr 1e-5 \
+  --patience 25 \
+  --metric weighted_f1 \
+  --augmentation geometric photometric \
+  --normalization imagenet
+
+# Example: full 5-fold transfer learning -> fine-tuning with ConvNeXt-Base and TTA
+uv run python scripts/train.py \
+  --backbone convnext_base \
+  --mode fine_tuning \
+  --folds 0 1 2 3 4 \
+  --tta-mode d4
+```
+
+### Per-Backbone Training Notebooks
+
+For interactive experimentation and hyperparameter tuning, three dedicated 9-section notebooks import the shared package utilities without duplicating training code:
+
+- `notebooks/train_densenet161.ipynb` — **DenseNet-161** (`12` feature stages, `26.5M` params, `BATCH_SIZE = 32`, `FINE_TUNED_STAGES = 12`, `FREEZE_BATCH_NORM = True`).
+- `notebooks/train_efficientnet_v2_m.ipynb` — **EfficientNetV2-M** (`9` feature stages, `52.9M` params, `BATCH_SIZE = 32`, `FINE_TUNED_STAGES = 9`, `FREEZE_BATCH_NORM = True`).
+- `notebooks/train_convnext_base.ipynb` — **ConvNeXt-Base** (`8` feature stages, `87.6M` params, `BATCH_SIZE = 16`, `FINE_TUNED_STAGES = 8`, `FREEZE_BATCH_NORM = False`).
+
+Each notebook centralizes all tunable settings in **Section 2** (`FOLD`, `AUGMENTATION`, `NORMALIZATION`, `EXCLUDE_ISSUES`, `LEARNING_RATE`, `FINE_TUNING_LEARNING_RATE`, `BACKBONE_LR_FACTOR`, `DROPOUT_RATE`, `FINE_TUNED_STAGES`, `METRIC = "weighted_f1"`, `PATIENCE`, `USE_CLASS_WEIGHTS`, `LABEL_SMOOTHING`, `SCHEDULER_TYPE`, and `MAX_BATCHES`), trains **From Scratch**, **Transfer Learning**, and **Fine-Tuning** with live loss/metric curves and per-stage gradient histograms, saves checkpoints under `models/<backbone>/`, compares all three regimes, and benchmarks deterministic TTA modes (`none`, `mirror`, `flips`, `rot90`, `d4`) alongside per-class recall and top confusion pairs.

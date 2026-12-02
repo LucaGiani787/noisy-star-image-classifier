@@ -100,7 +100,22 @@ def load_test_index(
     metadata_dir: Path,
     data_dir: Path | None = None,
 ) -> pd.DataFrame:
-    """Load the test image index in exact Kaggle submission ID order."""
+    """Load the test image index in exact Kaggle submission ID order.
+
+    Reads ``test_index.csv`` from ``metadata_dir`` when available, or falls back
+    to reconstructing paths from ``data_dir / 'sample_submission.csv'``.
+
+    Args:
+        metadata_dir: Directory containing exported EDA metadata CSV tables.
+        data_dir: Optional raw competition data directory used as fallback if
+            ``test_index.csv`` is absent.
+
+    Returns:
+        DataFrame with columns ``['id', 'relative_path']`` in submission order.
+
+    Raises:
+        FileNotFoundError: If ``test_index.csv`` is missing and ``data_dir`` is ``None``.
+    """
     test_index_path = Path(metadata_dir) / "test_index.csv"
     if test_index_path.is_file():
         test_df = pd.read_csv(test_index_path, dtype={"id": str})
@@ -121,7 +136,18 @@ def compute_fold_rgb_stats(
     metadata_dir: Path,
     train_df: pd.DataFrame,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    """Compute exact per-channel RGB mean and std strictly over `train_df` using `image_stats.csv`."""
+    """Compute exact per-channel RGB mean and std strictly over ``train_df``.
+
+    Merges ``train_df`` IDs against ``image_stats.csv`` and pools channel
+    moments via the law of total variance without touching validation samples.
+
+    Args:
+        metadata_dir: Directory containing ``image_stats.csv``.
+        train_df: Training-fold DataFrame containing an ``'id'`` column.
+
+    Returns:
+        Tuple ``(mean_rgb, std_rgb)`` of 3-float tuples in ``[0, 1]`` scale.
+    """
     stats_df = pd.read_csv(Path(metadata_dir) / "image_stats.csv", dtype={"id": str})
     fold_stats = train_df[["id"]].merge(stats_df, on="id", how="left", validate="one_to_one")
 
@@ -179,6 +205,21 @@ class StarImageDataset(Dataset):
         labeled: bool = True,
         return_id: bool = False,
     ) -> None:
+        """Initialize the lazy disk-backed dataset from an index DataFrame.
+
+        Args:
+            data_dir: Root directory containing ``train/`` and ``test/`` image folders.
+            df: DataFrame with an ``'id'`` column (plus ``'label'`` when ``labeled=True``
+                and optionally ``'relative_path'``).
+            split: Subdirectory name under ``data_dir`` used when ``'relative_path'``
+                is absent.
+            transform: Optional callable applied to each decoded RGB ``PIL.Image``.
+            labeled: Whether to load and return integer class labels.
+            return_id: Whether to include the string image ID in each returned item.
+
+        Raises:
+            ValueError: If required columns (``'id'``, or ``'label'`` when labeled) are missing.
+        """
         if "id" not in df.columns:
             raise ValueError("Input DataFrame must contain an 'id' column.")
         if labeled and "label" not in df.columns:
@@ -199,9 +240,23 @@ class StarImageDataset(Dataset):
         self.return_id = return_id
 
     def __len__(self) -> int:
+        """Return the number of images indexed by this dataset.
+
+        Returns:
+            Total sample count.
+        """
         return len(self.ids)
 
     def __getitem__(self, idx: int):
+        """Decode and transform a single RGB image from disk by index.
+
+        Args:
+            idx: Zero-based sample index.
+
+        Returns:
+            Depending on ``(labeled, return_id)``: ``(image, label)``,
+            ``(image, label, id)``, ``(image, id)``, or ``image``.
+        """
         with Image.open(self.paths[idx]) as im:
             rgb = im.convert("RGB")
             if self.transform is not None:
@@ -227,6 +282,14 @@ class RandomRot90(nn.Module):
     """Lossless random rotation by 0, 90, 180, or 270 degrees (pickle-safe for DataLoader workers)."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Rotate an image tensor randomly by 0, 90, 180, or 270 degrees.
+
+        Args:
+            x: Tensor whose last two dimensions are spatial height and width.
+
+        Returns:
+            Rotated tensor of the same shape and dtype as ``x``.
+        """
         k = int(torch.randint(0, 4, (1,)).item())
         return torch.rot90(x, k=k, dims=(-2, -1)) if k > 0 else x
 
@@ -236,7 +299,19 @@ def get_eval_transforms(
     mean: Sequence[float] = IMAGENET_MEAN,
     std: Sequence[float] = IMAGENET_STD,
 ) -> transforms.Compose:
-    """Build deterministic preprocessing pipeline (PIL -> [0, 1] float32 -> normalized tensor)."""
+    """Build deterministic preprocessing for validation and test inference.
+
+    Converts a PIL image into a ``[0, 1]`` float32 CHW tensor (resizing only
+    when ``image_size != 256``) and applies per-channel normalization.
+
+    Args:
+        image_size: Target square spatial resolution in pixels.
+        mean: Per-channel RGB normalization mean.
+        std: Per-channel RGB normalization standard deviation.
+
+    Returns:
+        Composed ``torchvision.transforms.v2`` transform pipeline.
+    """
     ops: list[Callable] = [transforms.ToImage()]
     if image_size != 256:
         ops.append(transforms.Resize((image_size, image_size), antialias=True))
@@ -250,7 +325,19 @@ def get_eval_transforms(
 
 
 def _resolve_augmentation_families(preset: str | Sequence[str]) -> frozenset[str]:
-    """Resolve a preset shortcut, atomic family name, or sequence of families into active families."""
+    """Resolve an augmentation preset name or family sequence into atomic family names.
+
+    Args:
+        preset: Single atomic family name, shortcut name (``'none'``,
+            ``'three_families'``, ``'all'``), or sequence combining family names.
+
+    Returns:
+        Frozen set of active atomic augmentation family identifiers.
+
+    Raises:
+        ValueError: If any preset/family name is unknown or ``'none'`` is mixed
+            inside a sequence.
+    """
     if isinstance(preset, str):
         if preset in AUGMENTATION_SHORTCUTS:
             return frozenset(AUGMENTATION_SHORTCUTS[preset])
@@ -368,7 +455,19 @@ def get_train_transforms(
 
 
 def get_tta_views(images: torch.Tensor, mode: str = "d4") -> list[torch.Tensor]:
-    """Generate deterministic Test-Time Augmentation views for an `(..., H, W)` image tensor."""
+    """Generate deterministic Test-Time Augmentation views for an image tensor.
+
+    Args:
+        images: Image tensor of shape ``(..., H, W)``.
+        mode: Symmetry group preset in ``VALID_TTA_MODES`` (``'none'``,
+            ``'mirror'``, ``'flips'``, ``'rot90'``, or full 8-view ``'d4'``).
+
+    Returns:
+        List of deterministically transformed tensors matching the shape of ``images``.
+
+    Raises:
+        ValueError: If ``mode`` is not in ``VALID_TTA_MODES``.
+    """
     if mode not in VALID_TTA_MODES:
         raise ValueError(f"Unknown TTA mode {mode!r}. Valid choices: {sorted(VALID_TTA_MODES)}.")
 
@@ -391,7 +490,16 @@ def get_tta_views(images: torch.Tensor, mode: str = "d4") -> list[torch.Tensor]:
 
 
 def _seed_worker(worker_id: int) -> None:
-    """Seed Python and NumPy deterministically inside each DataLoader worker process."""
+    """Seed Python and NumPy deterministically inside each DataLoader worker process.
+
+    Top-level function so Windows ``spawn`` multiprocessing can pickle it safely.
+
+    Args:
+        worker_id: Zero-based worker index supplied by PyTorch ``DataLoader``.
+
+    Returns:
+        None.
+    """
     worker_seed = torch.initial_seed() % (2**32)
     random.seed(worker_seed)
     np.random.seed(worker_seed)
@@ -401,7 +509,20 @@ def compute_class_weights(
     labels: Sequence[int] | np.ndarray,
     num_classes: int = 10,
 ) -> torch.Tensor:
-    """Compute balanced inverse-frequency class weights (`N / (K * N_c)`) strictly from training labels."""
+    """Compute balanced inverse-frequency class weights strictly from training labels.
+
+    Uses the standard balanced formula ``N / (K * N_c)`` for each class ``c``.
+
+    Args:
+        labels: Integer training-fold class labels.
+        num_classes: Total number of classes ``K``.
+
+    Returns:
+        Float32 tensor of shape ``(num_classes,)`` suitable for ``CrossEntropyLoss(weight=...)``.
+
+    Raises:
+        ValueError: If any class has zero samples in ``labels``.
+    """
     label_arr = np.asarray(labels, dtype=np.int64)
     counts = np.bincount(label_arr, minlength=num_classes)
     if np.any(counts == 0):
@@ -522,7 +643,23 @@ def create_test_dataloader(
     num_workers: int = 0,
     pin_memory: bool | None = None,
 ) -> DataLoader:
-    """Build a deterministic, unshuffled test DataLoader yielding `(images, ids)` in submission order."""
+    """Build a deterministic, unshuffled test DataLoader in Kaggle submission order.
+
+    Args:
+        data_dir: Root directory containing the competition ``test/`` PNGs.
+        metadata_dir: Directory containing ``test_index.csv``.
+        batch_size: Number of test images per batch.
+        image_size: Target spatial resolution matching the trained model.
+        mean: Per-channel RGB normalization mean used during training.
+        std: Per-channel RGB normalization std used during training.
+        num_workers: Number of background worker processes.
+        pin_memory: Optional override for CUDA pinned memory; defaults to
+            ``torch.cuda.is_available()``.
+
+    Returns:
+        Unshuffled ``DataLoader`` yielding ``(images, ids)`` aligned 1-to-1 with
+        ``test_index.csv``.
+    """
     test_df = load_test_index(metadata_dir, data_dir=data_dir)
     eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std)
     test_ds = StarImageDataset(
