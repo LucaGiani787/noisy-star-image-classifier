@@ -2405,3 +2405,323 @@ def top_confusion_pairs(
             }
         )
     return pd.DataFrame(records, columns=["true_class", "predicted_class", "count", "pct_of_true_class"])
+
+
+# ---------------------------------------------------------------------------
+# Evaluation, probability blending, and Kaggle submission validation
+# ---------------------------------------------------------------------------
+
+
+def load_model_from_checkpoint(
+    checkpoint_path: Path | str,
+    device: torch.device | str = "cpu",
+    backbone_override: str | None = None,
+    num_classes_override: int | None = None,
+    dropout_override: float | None = None,
+) -> tuple[nn.Module, dict]:
+    """Reconstruct an eval-mode ``StarClassifier`` directly from a saved checkpoint.
+
+    Reads architecture settings from ``payload['config']`` without downloading
+    pretrained weights, loads ``state_dict``, and switches the model to ``.eval()``.
+
+    Args:
+        checkpoint_path: Path to a ``.pt`` file produced by ``save_checkpoint()``
+            (or a raw ``state_dict`` when ``backbone_override`` is supplied).
+        device: Target PyTorch device onto which the model is loaded.
+        backbone_override: Optional backbone name overriding ``config['backbone']``.
+        num_classes_override: Optional class count overriding ``config['num_classes']``.
+        dropout_override: Optional dropout rate overriding ``config['dropout']``.
+
+    Returns:
+        Tuple ``(model, payload)`` where ``model`` is in ``.eval()`` mode on
+        ``device`` and ``payload`` is the normalized checkpoint dictionary.
+
+    Raises:
+        ValueError: If no backbone name is found in the checkpoint config or override.
+    """
+    from noisy_star_image_classifier.model import StarClassifier
+
+    payload = load_checkpoint(checkpoint_path, model=None, device=device)
+    config = payload.get("config") or {}
+
+    backbone = backbone_override or config.get("backbone")
+    if not backbone:
+        raise ValueError(
+            f"Checkpoint {checkpoint_path} does not store 'backbone' in config; "
+            "pass `backbone_override` explicitly."
+        )
+
+    num_classes = int(
+        num_classes_override if num_classes_override is not None else config.get("num_classes", 10)
+    )
+    dropout = float(
+        dropout_override if dropout_override is not None else config.get("dropout", 0.1)
+    )
+
+    model = StarClassifier(
+        backbone_name=str(backbone),
+        num_classes=num_classes,
+        pretrained=False,
+        trainable_stages=None,
+        dropout_rate=dropout,
+        freeze_batch_norm=False,
+    )
+    model.load_state_dict(payload["state_dict"])
+    model = model.to(device).eval()
+    return model, payload
+
+
+def blend_probabilities(
+    prob_arrays: Sequence[np.ndarray],
+    weights: Sequence[float] | None = None,
+) -> np.ndarray:
+    """Compute a normalized weighted average across multiple probability matrices.
+
+    Args:
+        prob_arrays: Non-empty sequence of float arrays with identical shape ``(N, C)``.
+        weights: Optional sequence of non-negative weights (strictly positive sum)
+            aligned with ``prob_arrays``; defaults to uniform averaging.
+
+    Returns:
+        Blended float32 probability array of shape ``(N, C)``.
+
+    Raises:
+        ValueError: If ``prob_arrays`` is empty, shapes mismatch, values are non-finite,
+            or ``weights`` are invalid.
+    """
+    if not prob_arrays:
+        raise ValueError("blend_probabilities() requires at least one probability matrix.")
+
+    arrays = [np.asarray(arr, dtype=np.float64) for arr in prob_arrays]
+    ref_shape = arrays[0].shape
+    if len(ref_shape) != 2:
+        raise ValueError(f"Expected 2D probability arrays (N, C); got shape {ref_shape}.")
+    for idx, arr in enumerate(arrays):
+        if arr.shape != ref_shape:
+            raise ValueError(
+                f"Probability array {idx} has shape {arr.shape}; expected {ref_shape}."
+            )
+        if not np.isfinite(arr).all():
+            raise ValueError(f"Probability array {idx} contains NaN or infinite values.")
+
+    if weights is None:
+        norm_weights = np.full(len(arrays), 1.0 / len(arrays), dtype=np.float64)
+    else:
+        if len(weights) != len(arrays):
+            raise ValueError(
+                f"Length of weights ({len(weights)}) must match number of arrays ({len(arrays)})."
+            )
+        w = np.asarray(weights, dtype=np.float64)
+        if (w < 0).any() or not np.isfinite(w).all() or float(w.sum()) <= 0.0:
+            raise ValueError("Ensemble weights must be finite, non-negative, and sum to > 0.")
+        norm_weights = w / w.sum()
+
+    blended = np.zeros(ref_shape, dtype=np.float64)
+    for arr, weight in zip(arrays, norm_weights):
+        blended += arr * weight
+    return blended.astype(np.float32)
+
+
+def plot_confusion_matrix(
+    y_true: np.ndarray | Sequence[int],
+    y_pred: np.ndarray | Sequence[int],
+    num_classes: int = 10,
+    class_names: Sequence[str] | None = None,
+    normalize: bool = False,
+    title: str = "Confusion Matrix",
+    save_path: Path | str | None = None,
+    show: bool = True,
+) -> np.ndarray:
+    """Plot an annotated confusion matrix heatmap and return the raw count matrix.
+
+    Args:
+        y_true: Ground-truth integer class labels.
+        y_pred: Predicted integer class labels.
+        num_classes: Total number of classes.
+        class_names: Optional axis tick labels aligned to ``0..num_classes-1``.
+        normalize: If True, normalize each row by its true-class support.
+        title: Plot title string.
+        save_path: Optional file path where the rendered PNG is saved.
+        show: If True, call ``plt.show()``; otherwise close the figure quietly.
+
+    Returns:
+        Raw integer confusion matrix NumPy array of shape ``(num_classes, num_classes)``.
+    """
+    labels = list(range(num_classes))
+    names = [str(n) for n in class_names] if class_names is not None else [str(c) for c in labels]
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+
+    if normalize:
+        row_sums = cm.sum(axis=1, keepdims=True)
+        display = cm.astype(np.float64) / np.maximum(row_sums, 1)
+        vmax = 1.0
+        cbar_label = "Row Proportion"
+    else:
+        display = cm.astype(np.float64)
+        vmax = float(display.max()) if display.size else 1.0
+        cbar_label = "Images"
+
+    fig, ax = plt.subplots(figsize=(8.2, 6.8))
+    im = ax.imshow(display, cmap="Blues", vmin=0.0, vmax=max(vmax, 1e-8))
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label=cbar_label)
+
+    ax.set_xticks(range(num_classes), names)
+    ax.set_yticks(range(num_classes), names)
+    ax.set(title=title, xlabel="Predicted Class", ylabel="True Class")
+    ax.grid(False)
+
+    threshold = vmax * 0.55
+    for i in range(num_classes):
+        for j in range(num_classes):
+            val = display[i, j]
+            text = f"{val:.2f}" if normalize else str(int(cm[i, j]))
+            color = "white" if val >= threshold else "#1a1a1a"
+            ax.text(j, i, text, ha="center", va="center", color=color, fontsize=9)
+
+    plt.tight_layout()
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+    return cm
+
+
+def validate_submission(
+    submission_df: pd.DataFrame,
+    expected_ids: Sequence[str],
+    num_classes: int = 10,
+) -> dict:
+    """Validate a Kaggle submission DataFrame against all competition format rules.
+
+    Verifies exact header ``['id', 'label']``, exact row count, zero missing
+    values, exact 1-to-1 ID alignment in submission order, and integer class
+    labels strictly inside ``0..num_classes-1``.
+
+    Args:
+        submission_df: Candidate submission DataFrame to validate.
+        expected_ids: Exact ordered sequence of competition test image IDs.
+        num_classes: Number of valid integer class labels (``0..num_classes-1``).
+
+    Returns:
+        Summary dictionary containing ``n_rows``, ``class_counts``,
+        ``class_percentages``, and ``missing_classes``.
+
+    Raises:
+        ValueError: If any submission integrity or formatting constraint fails.
+    """
+    expected_cols = ["id", "label"]
+    if list(submission_df.columns) != expected_cols:
+        raise ValueError(
+            f"Submission columns must be exactly {expected_cols}; got {list(submission_df.columns)}."
+        )
+
+    expected_list = [str(i) for i in expected_ids]
+    if len(submission_df) != len(expected_list):
+        raise ValueError(
+            f"Submission has {len(submission_df)} rows; expected exactly {len(expected_list)}."
+        )
+
+    if submission_df["id"].isna().any() or submission_df["label"].isna().any():
+        raise ValueError("Submission contains NaN or missing values in 'id' or 'label'.")
+
+    actual_ids = submission_df["id"].astype(str).tolist()
+    if actual_ids != expected_list:
+        if len(set(actual_ids)) != len(actual_ids):
+            raise ValueError("Submission contains duplicate 'id' entries.")
+        raise ValueError("Submission 'id' column does not match expected test IDs in exact order.")
+
+    labels_series = submission_df["label"]
+    if pd.api.types.is_bool_dtype(labels_series):
+        raise ValueError("Submission 'label' column must contain integers, not booleans.")
+    if not pd.api.types.is_integer_dtype(labels_series):
+        try:
+            numeric = pd.to_numeric(labels_series, errors="raise")
+        except Exception as exc:
+            raise ValueError("Submission 'label' column contains non-numeric values.") from exc
+        if not np.all(np.isfinite(numeric)) or not np.all(numeric == np.floor(numeric)):
+            raise ValueError("Submission 'label' column contains non-integer float values.")
+        label_vals = numeric.astype(np.int64).to_numpy()
+    else:
+        label_vals = labels_series.astype(np.int64).to_numpy()
+
+    min_label, max_label = int(label_vals.min()), int(label_vals.max())
+    if min_label < 0 or max_label >= num_classes:
+        raise ValueError(
+            f"Submission labels must be in [0, {num_classes - 1}]; found range [{min_label}, {max_label}]."
+        )
+
+    counts = np.bincount(label_vals, minlength=num_classes)
+    total = max(len(label_vals), 1)
+    return {
+        "n_rows": int(len(label_vals)),
+        "class_counts": {str(c): int(counts[c]) for c in range(num_classes)},
+        "class_percentages": {
+            str(c): round(100.0 * float(counts[c]) / total, 2) for c in range(num_classes)
+        },
+        "missing_classes": [int(c) for c in range(num_classes) if counts[c] == 0],
+    }
+
+
+def export_submission(
+    ids: Sequence[str],
+    preds_or_probs: np.ndarray | Sequence[int],
+    output_path: Path | str,
+    expected_ids: Sequence[str] | None = None,
+    num_classes: int = 10,
+) -> tuple[Path, dict]:
+    """Export predictions to a validated Kaggle ``id,label`` CSV file.
+
+    Accepts either 1D integer predictions or 2D class probability matrices,
+    validates all competition formatting rules before and after writing to disk,
+    and returns the saved path with predicted class distribution statistics.
+
+    Args:
+        ids: Ordered sequence of test image IDs aligned with ``preds_or_probs``.
+        preds_or_probs: 1D integer class predictions ``(N,)`` or 2D class
+            probabilities ``(N, C)`` (converted via ``argmax(axis=1)``).
+        output_path: Destination ``.csv`` file path.
+        expected_ids: Optional authoritative submission ID sequence to verify exact
+            order against; defaults to ``ids``.
+        num_classes: Number of valid integer class labels.
+
+    Returns:
+        Tuple ``(saved_path, validation_summary)``.
+
+    Raises:
+        ValueError: If input lengths mismatch or submission validation fails.
+    """
+    arr = np.asarray(preds_or_probs)
+    if arr.ndim == 2:
+        if arr.shape[1] != num_classes:
+            raise ValueError(
+                f"Expected probability matrix with {num_classes} columns; got {arr.shape[1]}."
+            )
+        preds = arr.argmax(axis=1).astype(np.int64)
+    elif arr.ndim == 1:
+        preds = arr
+    else:
+        raise ValueError(f"Expected 1D predictions or 2D probabilities; got {arr.ndim}D array.")
+
+    id_list = [str(i) for i in ids]
+    if len(id_list) != len(preds):
+        raise ValueError(
+            f"Length of ids ({len(id_list)}) does not match predictions ({len(preds)})."
+        )
+
+    sub_df = pd.DataFrame({"id": id_list, "label": preds})
+    ref_ids = expected_ids if expected_ids is not None else id_list
+    validate_submission(sub_df, expected_ids=ref_ids, num_classes=num_classes)
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sub_df["label"] = sub_df["label"].astype(np.int64)
+    sub_df.to_csv(out_path, index=False, lineterminator="\n")
+
+    # Re-read from disk to guarantee exact serialization integrity
+    reloaded = pd.read_csv(out_path, dtype={"id": str})
+    summary = validate_submission(reloaded, expected_ids=ref_ids, num_classes=num_classes)
+    return out_path, summary

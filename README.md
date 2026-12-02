@@ -151,3 +151,36 @@ For interactive experimentation and hyperparameter tuning, three dedicated 9-sec
 - `notebooks/train_convnext_base.ipynb` — **ConvNeXt-Base** (`8` feature stages, `87.6M` params, `BATCH_SIZE = 16`, `FINE_TUNED_STAGES = 8`, `FREEZE_BATCH_NORM = False`).
 
 Each notebook centralizes all tunable settings in **Section 2** (`FOLD`, `AUGMENTATION`, `NORMALIZATION`, `EXCLUDE_ISSUES`, `LEARNING_RATE`, `FINE_TUNING_LEARNING_RATE`, `BACKBONE_LR_FACTOR`, `DROPOUT_RATE`, `FINE_TUNED_STAGES`, `METRIC = "weighted_f1"`, `PATIENCE`, `USE_CLASS_WEIGHTS`, `LABEL_SMOOTHING`, `SCHEDULER_TYPE`, and `MAX_BATCHES`), trains **From Scratch**, **Transfer Learning**, and **Fine-Tuning** with live loss/metric curves and per-stage gradient histograms, saves checkpoints under `models/<backbone>/`, compares all three regimes, and benchmarks deterministic TTA modes (`none`, `mirror`, `flips`, `rot90`, `d4`) alongside per-class recall and top confusion pairs.
+
+---
+
+## Evaluation, Ensembling & Kaggle Submission
+
+`scripts/evaluate.py` (backed by `load_model_from_checkpoint()`, `blend_probabilities()`, `plot_confusion_matrix()`, `validate_submission()`, and `export_submission()` in `src/noisy_star_image_classifier/utils.py`) evaluates saved checkpoints and generates strictly validated Kaggle submissions:
+
+1. **Flexible Checkpoint Discovery & Weighting** — Accepts 1 checkpoint (`--checkpoints`), 5 fold checkpoints, or multiple run/notebook directories (`--checkpoint-dirs`, matching `fold_*_best.pt` or falling back to `fold*_fine_tuning.pt`) with optional per-checkpoint or per-directory `--weights`. Each checkpoint is automatically evaluated with its own stored `image_size`, `mean`, and `std`.
+2. **Leak-Free Out-Of-Fold (OOF) Evaluation** — Evaluates each validation fold strictly with checkpoints trained without that fold, computes global and per-fold **Weighted F1** / Macro F1 / Accuracy, supports `--benchmark-tta` to auto-select the highest-Weighted-F1 TTA symmetry mode (`none`, `mirror`, `flips`, `rot90`, `d4`), and exports `oof_predictions.csv`, raw and normalized confusion matrices (`oof_confusion_matrix.png`, `oof_confusion_matrix_norm.png`), and `oof_top_confusions.csv`.
+3. **Validated Test Inference & Submission Export** — Probability-blends all provided checkpoints across the `14,736` unlabeled `data/test/` images in exact `test_index.csv` order, verifies exact `id,label` header, row count, ID alignment, zero NaNs/duplicates, and integer labels in `0..9` both before and after disk write, logs predicted class distributions, writes `submissions/<run_name>/submission.csv`, and optionally caches `test_probabilities.npz` (`--save-probs`).
+
+```bash
+# 1. Single checkpoint from a notebook -> first validated Kaggle submission
+uv run python scripts/evaluate.py \
+  --checkpoints models/densenet161/fold0_fine_tuning.pt \
+  --tta-mode d4 \
+  --run-name densenet161_fold0
+
+# 2. Full 5-fold single-backbone OOF TTA benchmark + submission
+uv run python scripts/evaluate.py \
+  --checkpoint-dirs models/efficientnet_v2_m_5fold \
+  --benchmark-tta \
+  --save-probs \
+  --run-name effnetv2m_5fold
+
+# 3. Multi-backbone weighted ensemble (DenseNet-161 + EfficientNetV2-M + ConvNeXt-Base)
+uv run python scripts/evaluate.py \
+  --checkpoint-dirs models/densenet161_5fold models/efficientnet_v2_m_5fold models/convnext_base_5fold \
+  --weights 0.25 0.35 0.40 \
+  --tta-mode d4 \
+  --save-probs \
+  --run-name ensemble_3backbones
+```
