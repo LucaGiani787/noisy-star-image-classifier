@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
 import numpy as np
 import pandas as pd
 import torch
@@ -26,7 +27,7 @@ from PIL import Image
 from scipy.fft import dctn
 from scipy.ndimage import gaussian_filter
 from sklearn.cluster import KMeans
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
 from sklearn.model_selection import StratifiedGroupKFold
 from torch import nn
 from torch.utils.data import DataLoader
@@ -1407,3 +1408,372 @@ def fit(
         kept = "best weights restored" if should_restore else "last-epoch weights kept"
         print(f"Best epoch {history['best_epoch']} | val {metric} {best_score:.4f} ({kept})")
     return history
+
+
+# ---------------------------------------------------------------------------
+# Inference (with TTA), checkpoint I/O, gradient histograms, and comparisons
+# ---------------------------------------------------------------------------
+
+
+def _unpack_inference_batch(
+    batch: object,
+) -> tuple[torch.Tensor, torch.Tensor | None, list[str] | None]:
+    """Unpack ``(x)``, ``(x, y)``, ``(x, ids)``, or ``(x, y, ids)`` from a DataLoader batch."""
+    if isinstance(batch, torch.Tensor):
+        return batch, None, None
+    if not isinstance(batch, (tuple, list)):
+        raise ValueError(f"Unsupported batch type {type(batch).__name__}.")
+    if len(batch) == 1:
+        return batch[0], None, None
+    if len(batch) == 2:
+        x, second = batch
+        if isinstance(second, torch.Tensor):
+            return x, second, None
+        return x, None, [str(item) for item in second]
+    if len(batch) == 3:
+        x, y, ids = batch
+        return x, y, [str(item) for item in ids]
+    raise ValueError(f"Unsupported batch tuple length: {len(batch)}.")
+
+
+def predict_proba(
+    model: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    tta_mode: str = "none",
+    max_batches: int | None = None,
+) -> dict[str, np.ndarray | list[str] | None]:
+    """Run inference (with optional deterministic TTA) on labeled or unlabeled loaders.
+
+    Returns a dictionary containing:
+      - ``'probs'``: ``(N, C)`` float32 class probabilities.
+      - ``'preds'``: ``(N,)`` int64 argmax class predictions.
+      - ``'labels'``: ``(N,)`` int64 ground-truth labels (or ``None`` if unlabeled).
+      - ``'ids'``: ``list[str]`` sample IDs (or ``None`` if loader does not yield IDs).
+    """
+    from noisy_star_image_classifier.dataset import get_tta_views
+
+    model.eval()
+    use_amp = device.type == "cuda"
+    non_blocking = use_amp
+    has_proba_method = callable(getattr(model, "predict_proba", None))
+
+    all_probs: list[torch.Tensor] = []
+    all_labels: list[torch.Tensor] = []
+    all_ids: list[str] = []
+
+    with torch.inference_mode(), torch.autocast(device_type=device.type, enabled=use_amp):
+        for batch_idx, batch in enumerate(loader):
+            if max_batches is not None and batch_idx >= max_batches:
+                break
+            x, y, ids = _unpack_inference_batch(batch)
+            x = x.to(device, non_blocking=non_blocking)
+
+            views = get_tta_views(x, mode=tta_mode)
+            view_probs: list[torch.Tensor] = []
+            for view in views:
+                if has_proba_method:
+                    probs_v = model.predict_proba(view).float()
+                else:
+                    probs_v = torch.softmax(model(view).float(), dim=1)
+                view_probs.append(probs_v)
+
+            mean_probs = torch.stack(view_probs, dim=0).mean(dim=0)
+            all_probs.append(mean_probs.cpu())
+            if y is not None:
+                all_labels.append(y.cpu())
+            if ids is not None:
+                all_ids.extend(ids)
+
+    if not all_probs:
+        raise ValueError("Inference DataLoader yielded 0 samples.")
+
+    probs_np = torch.cat(all_probs, dim=0).numpy().astype(np.float32, copy=False)
+    preds_np = probs_np.argmax(axis=1).astype(np.int64, copy=False)
+    labels_np = torch.cat(all_labels, dim=0).numpy().astype(np.int64, copy=False) if all_labels else None
+    return {
+        "probs": probs_np,
+        "preds": preds_np,
+        "labels": labels_np,
+        "ids": all_ids if all_ids else None,
+    }
+
+
+def predict(
+    model: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    tta_mode: str = "none",
+    max_batches: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(y_true, y_pred)`` NumPy arrays for every sample in a labeled DataLoader."""
+    result = predict_proba(model, loader, device, tta_mode=tta_mode, max_batches=max_batches)
+    if result["labels"] is None:
+        raise ValueError("predict() requires a labeled DataLoader; use predict_proba() for unlabeled test data.")
+    return result["labels"], result["preds"]
+
+
+def evaluate_tta_modes(
+    model: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    modes: Sequence[str] = ("none", "mirror", "flips", "rot90", "d4"),
+    metric: str = "weighted_f1",
+    max_batches: int | None = None,
+) -> pd.Series:
+    """Evaluate a sequence of deterministic TTA modes on a labeled loader and return scores."""
+    scores: dict[str, float] = {}
+    for mode in modes:
+        y_true, y_pred = predict(model, loader, device, tta_mode=mode, max_batches=max_batches)
+        scores[mode] = compute_score(y_true, y_pred, metric=metric)
+    return pd.Series(scores, name=f"Validation {METRIC_LABELS.get(metric, metric)}")
+
+
+def save_checkpoint(
+    path: Path | str,
+    model: nn.Module,
+    config: dict | None = None,
+    metrics: dict | None = None,
+    history: dict | None = None,
+) -> Path:
+    """Save CPU ``state_dict`` together with model config, metrics, and training history."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cpu_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+    payload = {
+        "state_dict": cpu_state,
+        "config": dict(config) if config is not None else {},
+        "metrics": dict(metrics) if metrics is not None else {},
+        "history": dict(history) if history is not None else None,
+    }
+    torch.save(payload, out_path)
+    return out_path
+
+
+def load_checkpoint(
+    path: Path | str,
+    model: nn.Module | None = None,
+    device: torch.device | str = "cpu",
+    strict: bool = True,
+) -> dict:
+    """Load a checkpoint saved by ``save_checkpoint()`` (or a raw ``state_dict``) and optionally apply it."""
+    ckpt = torch.load(Path(path), map_location=device, weights_only=False)
+    if isinstance(ckpt, dict) and "state_dict" in ckpt:
+        payload = ckpt
+    else:
+        payload = {"state_dict": ckpt, "config": {}, "metrics": {}, "history": None}
+
+    if model is not None:
+        model.load_state_dict(payload["state_dict"], strict=strict)
+    return payload
+
+
+def record_gradients(
+    model: nn.Module,
+    record: dict,
+    epoch: int,
+    layers: dict[str, nn.Module] | None = None,
+    every: int = 5,
+    max_values: int = 10_000,
+) -> None:
+    """Append a subsampled gradient snapshot per layer on epoch 1 and every ``every`` epochs."""
+    if epoch > 1 and epoch % every != 0:
+        return
+
+    if layers is None:
+        modules = [m for m in model.modules() if isinstance(m, (nn.Linear, nn.Conv2d))]
+        layers = {f"Layer {i} ({type(m).__name__})": m for i, m in enumerate(modules, start=1)}
+
+    record.setdefault("epochs", []).append(int(epoch))
+    gradients: dict[str, list[np.ndarray]] = record.setdefault("gradients", {})
+    for name, layer in layers.items():
+        grads = [p.grad.detach().flatten() for p in layer.parameters() if p.grad is not None]
+        if grads:
+            values = torch.cat(grads)
+            values = values[torch.isfinite(values)]
+            if values.numel() > 0:
+                stride = max(1, values.numel() // max_values)
+                gradients.setdefault(name, []).append(values[::stride].cpu().numpy())
+
+
+def plot_gradient_histograms(
+    tensors: dict[str, list[np.ndarray]],
+    epochs: Sequence[int],
+    columns: int = 5,
+    save_path: Path | str | None = None,
+    show: bool = True,
+) -> None:
+    """Plot stacked ridge histograms of per-layer gradients across recorded epochs (oldest at back)."""
+    if not tensors:
+        print("No recorded gradients to plot.")
+        return
+
+    colours = LinearSegmentedColormap.from_list("grad_ridge", ["#fbd6c4", "#7a2a0a"])
+    kernel = np.exp(-0.5 * np.linspace(-2, 2, 9) ** 2)
+    cols = min(columns, len(tensors))
+    rows = -(-len(tensors) // cols)
+    fig, axes = plt.subplots(rows, cols, figsize=(4.5 * cols, 4.8 * rows), squeeze=False)
+    for ax in axes.flat[len(tensors):]:
+        ax.axis("off")
+
+    for ax, (name, raw_slices) in zip(axes.flat, tensors.items()):
+        slices = [vals[vals != 0] for vals in raw_slices]
+        non_empty = [vals for vals in slices if vals.size > 0]
+        if not non_empty:
+            ax.set(title=f"{name}\n(all zero)")
+            ax.axis("off")
+            continue
+
+        n = len(slices)
+        low, high = np.percentile(np.concatenate(non_empty), [1, 99])
+        margin = 0.15 * (high - low) + 1e-8
+        bins = np.linspace(low - margin, high + margin, 81)
+        centres = (bins[:-1] + bins[1:]) / 2
+
+        counts = np.stack(
+            [
+                np.convolve(np.histogram(vals, bins)[0], kernel, mode="same")
+                if vals.size > 0
+                else np.zeros(len(centres))
+                for vals in slices
+            ]
+        )
+        heights = 5.0 * counts / max(float(counts.max()), 1.0)
+
+        for k, height in enumerate(heights):
+            ax.fill_between(
+                centres,
+                n - 1 - k,
+                n - 1 - k + height,
+                facecolor=colours(k / max(1, n - 1)),
+                edgecolor="white",
+                linewidth=0.6,
+                zorder=k,
+            )
+
+        ticks = list(range(0, n, max(1, round(n / 5))))
+        ax.set_yticks([n - 1 - k for k in ticks], [epochs[k] for k in ticks if k < len(epochs)])
+        ax.yaxis.tick_right()
+        ax.yaxis.set_label_position("right")
+        ax.set(title=name, xlabel="Gradient", ylabel="Epoch", xlim=(bins[0], bins[-1]))
+        ax.xaxis.set_major_locator(plt.MaxNLocator(5))
+        ax.ticklabel_format(axis="x", style="sci", scilimits=(-2, 3))
+        ax.grid(False)
+
+    plt.tight_layout()
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def compare_experiments(
+    models: dict[str, nn.Module],
+    histories: dict[str, dict],
+    metric: str = "weighted_f1",
+) -> pd.DataFrame:
+    """Build a side-by-side summary table comparing trained experiments (e.g., 3 modes)."""
+    val_col = f"Validation {METRIC_LABELS.get(metric, metric)}"
+    rows: list[dict] = []
+    for name, history in histories.items():
+        val_series = history.get(f"val_{metric}")
+        if val_series is None:
+            raise KeyError(f"Experiment {name!r} history does not contain 'val_{metric}'.")
+        trainable = (
+            sum(p.numel() for p in models[name].parameters() if p.requires_grad)
+            if name in models
+            else 0
+        )
+        rows.append(
+            {
+                "Experiment": name,
+                "Trainable parameters": int(trainable),
+                "Epochs": int(len(history["train_loss"])),
+                "Best epoch": int(history.get("best_epoch", int(np.argmax(val_series)) + 1)),
+                "Minutes": round(float(history.get("seconds", 0.0)) / 60.0, 2),
+                val_col: round(float(max(val_series)), 4),
+            }
+        )
+    return pd.DataFrame(rows).set_index("Experiment")
+
+
+def plot_experiment_comparison(
+    histories: dict[str, dict],
+    metric: str = "weighted_f1",
+    offset_fine_tuning: bool = True,
+    title: str | None = None,
+    save_path: Path | str | None = None,
+    show: bool = True,
+) -> None:
+    """Overlay validation loss and monitored metric curves across multiple experiments."""
+    if not histories:
+        raise ValueError("histories dictionary must be non-empty.")
+
+    tl_epochs = 0
+    if offset_fine_tuning:
+        for name, hist in histories.items():
+            if "transfer" in name.lower():
+                tl_epochs = len(hist["val_loss"])
+                break
+
+    fig, axes = plt.subplots(1, 2, figsize=(16, 4.8))
+    for idx, (name, hist) in enumerate(histories.items()):
+        colour = PALETTE[idx % len(PALETTE)]
+        offset = tl_epochs if (offset_fine_tuning and "fine" in name.lower()) else 0
+        epochs = np.arange(1, len(hist["val_loss"]) + 1) + offset
+        axes[0].plot(epochs, hist["val_loss"], color=colour, linewidth=1.8, label=name)
+        axes[1].plot(epochs, hist[f"val_{metric}"], color=colour, linewidth=1.8, label=name)
+
+    axes[0].set(title="Validation Loss", xlabel="Epoch")
+    axes[1].set(title=f"Validation {METRIC_LABELS.get(metric, metric)}", xlabel="Epoch")
+    axes[0].legend()
+    axes[1].legend(loc="lower right")
+    if title:
+        fig.suptitle(title, fontsize=13, y=1.02)
+    plt.tight_layout()
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def top_confusion_pairs(
+    y_true: np.ndarray | Sequence[int],
+    y_pred: np.ndarray | Sequence[int],
+    num_classes: int = 10,
+    class_names: Sequence[str] | None = None,
+    top_k: int = 10,
+) -> pd.DataFrame:
+    """Return a DataFrame of the ``top_k`` most frequent off-diagonal misclassifications."""
+    labels = list(range(num_classes))
+    names = [str(n) for n in class_names] if class_names is not None else [f"Class {c}" for c in labels]
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+    row_totals = cm.sum(axis=1)
+    cm_off = cm.copy()
+    np.fill_diagonal(cm_off, 0)
+
+    flat_indices = np.argsort(-cm_off, axis=None)
+    records: list[dict] = []
+    for flat_idx in flat_indices:
+        t, p = divmod(int(flat_idx), num_classes)
+        count = int(cm_off[t, p])
+        if count == 0 or len(records) >= top_k:
+            break
+        pct = 100.0 * count / row_totals[t] if row_totals[t] > 0 else 0.0
+        records.append(
+            {
+                "true_class": names[t],
+                "predicted_class": names[p],
+                "count": count,
+                "pct_of_true_class": round(pct, 2),
+            }
+        )
+    return pd.DataFrame(records, columns=["true_class", "predicted_class", "count", "pct_of_true_class"])
