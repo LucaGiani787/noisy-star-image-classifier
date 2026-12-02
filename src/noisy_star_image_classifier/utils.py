@@ -6,24 +6,30 @@ Primary leaderboard metric: weighted F1-score
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
 import os
 import random
-from collections.abc import Sequence
+import re
+import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import torch
 from PIL import Image
 from scipy.fft import dctn
 from scipy.ndimage import gaussian_filter
 from sklearn.cluster import KMeans
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
 from sklearn.model_selection import StratifiedGroupKFold
+from torch import nn
+from torch.utils.data import DataLoader
 
 PALETTE: list[str] = [
     "#2a78d6",
@@ -37,6 +43,13 @@ PALETTE: list[str] = [
 ]
 IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
+VALID_METRICS: tuple[str, ...] = ("weighted_f1", "macro_f1", "accuracy")
+METRIC_LABELS: dict[str, str] = {
+    "loss": "Loss",
+    "weighted_f1": "F1 score (weighted)",
+    "macro_f1": "F1 score (macro)",
+    "accuracy": "Accuracy",
+}
 
 
 def set_seed(seed: int = 42) -> np.random.Generator:
@@ -1063,3 +1076,334 @@ def export_cleaned_dataset(
     }
     (out_dir / "eda_summary.json").write_text(json.dumps(eda_summary, indent=4) + "\n", encoding="utf-8")
     return data_config, eda_summary
+
+
+# ---------------------------------------------------------------------------
+# PyTorch training, validation, and early-stopping engine
+# ---------------------------------------------------------------------------
+
+
+def get_device(prefer_cuda: bool = True) -> torch.device:
+    """Return the active PyTorch device (enabling cuDNN benchmark mode on CUDA)."""
+    if prefer_cuda and torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def weights_path(models_dir: Path | str, name: str) -> Path:
+    """Return a sanitized ``.pt`` checkpoint path for ``name`` inside ``models_dir``."""
+    out_dir = Path(models_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_").lower()
+    if not slug:
+        raise ValueError(f"Cannot build a valid checkpoint filename from {name!r}.")
+    return out_dir / f"{slug}.pt"
+
+
+def compute_score(
+    y_true: np.ndarray | Sequence[int],
+    y_pred: np.ndarray | Sequence[int],
+    metric: str = "weighted_f1",
+) -> float:
+    """Compute the monitored classification score (default: leaderboard ``weighted_f1``)."""
+    if metric == "weighted_f1":
+        return float(f1_score(y_true, y_pred, average="weighted", zero_division=0))
+    if metric == "macro_f1":
+        return float(f1_score(y_true, y_pred, average="macro", zero_division=0))
+    if metric == "accuracy":
+        return float(accuracy_score(y_true, y_pred))
+    raise ValueError(f"Unknown metric {metric!r}. Valid choices: {list(VALID_METRICS)}.")
+
+
+def compute_classification_metrics(
+    y_true: np.ndarray | Sequence[int],
+    y_pred: np.ndarray | Sequence[int],
+) -> dict[str, float]:
+    """Return Accuracy, Macro Precision/Recall/F1, and Weighted F1 without printing."""
+    return {
+        "accuracy": float(accuracy_score(y_true, y_pred)),
+        "precision_macro": float(precision_score(y_true, y_pred, average="macro", zero_division=0)),
+        "recall_macro": float(recall_score(y_true, y_pred, average="macro", zero_division=0)),
+        "f1_macro": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
+        "f1_weighted": float(f1_score(y_true, y_pred, average="weighted", zero_division=0)),
+    }
+
+
+def _unpack_labeled_batch(batch: tuple) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract ``(images, labels)`` from either ``(x, y)`` or ``(x, y, ids)`` batches."""
+    if len(batch) < 2:
+        raise ValueError(f"Expected labeled batch of length >= 2; got {len(batch)}.")
+    return batch[0], batch[1]
+
+
+def plot_history(
+    history: dict,
+    max_epochs: int | None = None,
+    title: str | None = None,
+    save_path: Path | str | None = None,
+    show: bool = True,
+) -> None:
+    """Plot training and validation loss and monitored metric curves, marking ``best_epoch``."""
+    metrics = [key.removeprefix("train_") for key in history if key.startswith("train_")]
+    if not metrics:
+        raise ValueError("History dictionary does not contain any 'train_*' series.")
+
+    fig, axes = plt.subplots(1, len(metrics), figsize=(8 * len(metrics), 4.5), squeeze=False)
+    epochs = range(1, len(history["train_loss"]) + 1)
+    x_max = max(2, max_epochs or len(epochs))
+
+    for ax, metric_name in zip(axes.flat, metrics):
+        ax.plot(epochs, history[f"train_{metric_name}"], color=PALETTE[0], label="Training")
+        ax.plot(epochs, history[f"val_{metric_name}"], color=PALETTE[1], label="Validation")
+        if "best_epoch" in history:
+            ax.axvline(
+                history["best_epoch"],
+                color="#898781",
+                linestyle="--",
+                linewidth=1.2,
+                label=f"Best epoch ({history['best_epoch']})",
+            )
+        ax.set(
+            title=METRIC_LABELS.get(metric_name, metric_name),
+            xlabel="Epoch",
+            xlim=(1, x_max),
+        )
+        ax.legend()
+
+    if title:
+        fig.suptitle(title, fontsize=13, y=1.02)
+    plt.tight_layout()
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def train_one_epoch(
+    model: nn.Module,
+    loader: DataLoader,
+    criterion: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler,
+    device: torch.device,
+    metric: str = "weighted_f1",
+    max_grad_norm: float | None = None,
+    max_batches: int | None = None,
+) -> tuple[float, float]:
+    """Run one training epoch with CUDA mixed precision; return ``(mean_loss, score)``."""
+    model.train()
+    use_amp = device.type == "cuda"
+    non_blocking = use_amp
+
+    total_loss = 0.0
+    n_samples = 0
+    targets: list[torch.Tensor] = []
+    preds: list[torch.Tensor] = []
+
+    for batch_idx, batch in enumerate(loader):
+        if max_batches is not None and batch_idx >= max_batches:
+            break
+        x, y = _unpack_labeled_batch(batch)
+        x = x.to(device, non_blocking=non_blocking)
+        y = y.to(device, non_blocking=non_blocking)
+
+        with torch.autocast(device_type=device.type, enabled=use_amp):
+            logits = model(x)
+            loss = criterion(logits, y)
+
+        optimizer.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        if max_grad_norm is not None:
+            scaler.unscale_(optimizer)
+            nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        scaler.step(optimizer)
+        scaler.update()
+
+        batch_size = x.size(0)
+        total_loss += float(loss.item()) * batch_size
+        n_samples += batch_size
+        targets.append(y.detach().cpu())
+        preds.append(logits.detach().argmax(dim=1).cpu())
+
+    if n_samples == 0:
+        raise ValueError("Training DataLoader yielded 0 samples.")
+    y_true = torch.cat(targets).numpy()
+    y_pred = torch.cat(preds).numpy()
+    return total_loss / n_samples, compute_score(y_true, y_pred, metric=metric)
+
+
+def evaluate(
+    model: nn.Module,
+    loader: DataLoader,
+    criterion: nn.Module,
+    device: torch.device,
+    metric: str = "weighted_f1",
+    max_batches: int | None = None,
+) -> tuple[float, float]:
+    """Evaluate ``model`` on ``loader`` without gradients; return ``(mean_loss, score)``."""
+    model.eval()
+    use_amp = device.type == "cuda"
+    non_blocking = use_amp
+
+    total_loss = 0.0
+    n_samples = 0
+    targets: list[torch.Tensor] = []
+    preds: list[torch.Tensor] = []
+
+    with torch.inference_mode(), torch.autocast(device_type=device.type, enabled=use_amp):
+        for batch_idx, batch in enumerate(loader):
+            if max_batches is not None and batch_idx >= max_batches:
+                break
+            x, y = _unpack_labeled_batch(batch)
+            x = x.to(device, non_blocking=non_blocking)
+            y = y.to(device, non_blocking=non_blocking)
+            logits = model(x)
+            loss = criterion(logits, y)
+
+            batch_size = x.size(0)
+            total_loss += float(loss.item()) * batch_size
+            n_samples += batch_size
+            targets.append(y.cpu())
+            preds.append(logits.argmax(dim=1).cpu())
+
+    if n_samples == 0:
+        raise ValueError("Evaluation DataLoader yielded 0 samples.")
+    y_true = torch.cat(targets).numpy()
+    y_pred = torch.cat(preds).numpy()
+    return total_loss / n_samples, compute_score(y_true, y_pred, metric=metric)
+
+
+def fit(
+    model: nn.Module,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    criterion: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    device: torch.device,
+    epochs: int,
+    metric: str = "weighted_f1",
+    patience: int = 0,
+    scheduler: object | None = None,
+    max_grad_norm: float | None = None,
+    restore_best: bool | None = None,
+    verbose: int = 10,
+    live: int = 0,
+    callback: Callable[[nn.Module, int], None] | None = None,
+    max_batches: int | None = None,
+) -> dict:
+    """Train ``model`` for up to ``epochs`` epochs with mixed precision and optional early stopping.
+
+    With ``patience > 0`` (or ``restore_best=True``), restores the best validation ``state_dict``
+    monitored on ``metric`` (default: ``'weighted_f1'``). Supports optional LR scheduling,
+    per-epoch ``callback(model, epoch)`` hooks, and live notebook curve updates via ``live``.
+    """
+    if epochs < 1:
+        raise ValueError(f"epochs must be >= 1; got {epochs}.")
+    if metric not in VALID_METRICS:
+        raise ValueError(f"Unknown metric {metric!r}. Valid choices: {list(VALID_METRICS)}.")
+
+    should_restore = (patience > 0) if restore_best is None else bool(restore_best)
+    history: dict = {
+        "metric": metric,
+        "train_loss": [],
+        "val_loss": [],
+        f"train_{metric}": [],
+        f"val_{metric}": [],
+        "lr": [],
+    }
+    best_score = -np.inf
+    best_state: dict[str, torch.Tensor] | None = None
+    wait = 0
+    log: list[str] = []
+    start = time.time()
+
+    scaler = torch.amp.GradScaler(device.type, enabled=(device.type == "cuda"))
+
+    for epoch in range(1, epochs + 1):
+        current_lr = float(optimizer.param_groups[0]["lr"])
+        train_loss, train_score = train_one_epoch(
+            model,
+            train_loader,
+            criterion,
+            optimizer,
+            scaler,
+            device,
+            metric=metric,
+            max_grad_norm=max_grad_norm,
+            max_batches=max_batches,
+        )
+        val_loss, val_score = evaluate(
+            model,
+            val_loader,
+            criterion,
+            device,
+            metric=metric,
+            max_batches=max_batches,
+        )
+
+        history["train_loss"].append(train_loss)
+        history["val_loss"].append(val_loss)
+        history[f"train_{metric}"].append(train_score)
+        history[f"val_{metric}"].append(val_score)
+        history["lr"].append(current_lr)
+
+        if callback is not None:
+            callback(model, epoch)
+
+        if scheduler is not None:
+            if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                monitored = val_loss if scheduler.mode == "min" else val_score
+                scheduler.step(monitored)
+            else:
+                scheduler.step()
+
+        if val_score > best_score:
+            best_score = val_score
+            wait = 0
+            history["best_epoch"] = epoch
+            history["best_val_score"] = float(best_score)
+            if should_restore:
+                best_state = copy.deepcopy(model.state_dict())
+        else:
+            wait += 1
+
+        stop = patience > 0 and wait >= patience
+        is_due = lambda every: every > 0 and (epoch == 1 or epoch % every == 0 or epoch == epochs or stop)
+
+        if is_due(verbose):
+            log.append(
+                f"Epoch {epoch:3d}/{epochs} | Train: loss {train_loss:.4f}, {metric} {train_score:.4f} | "
+                f"Val: loss {val_loss:.4f}, {metric} {val_score:.4f} | lr {current_lr:.2e}"
+            )
+            if not live:
+                print(log[-1])
+
+        if is_due(live):
+            try:
+                from IPython.display import clear_output
+
+                clear_output(wait=True)
+            except ImportError:
+                pass
+            plot_history(history, max_epochs=epochs)
+            if log:
+                print("\n".join(log))
+
+        if stop:
+            if verbose:
+                print(f"Early stopping at epoch {epoch} (patience={patience})")
+            break
+
+    if should_restore and best_state is not None:
+        model.load_state_dict(best_state)
+
+    history["seconds"] = time.time() - start
+    if verbose:
+        kept = "best weights restored" if should_restore else "last-epoch weights kept"
+        print(f"Best epoch {history['best_epoch']} | val {metric} {best_score:.4f} ({kept})")
+    return history
