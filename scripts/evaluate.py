@@ -1,0 +1,797 @@
+"""Evaluation, multi-checkpoint ensembling, and validated Kaggle submission CLI.
+
+Supports three seamless regimes with the same command-line interface:
+  - Single checkpoint (e.g., one Fold-0 notebook checkpoint).
+  - Single-backbone 5-fold CV ensemble (5 fold checkpoints).
+  - Multi-backbone ensemble (e.g., DenseNet-161 + EfficientNetV2-M + ConvNeXt-Base).
+
+During OOF evaluation, every fold is predicted strictly by checkpoints trained
+without that fold. During test inference, all checkpoints are probability-blended
+with optional deterministic TTA and validated strictly against Kaggle rules.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import DataLoader
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from noisy_star_image_classifier.dataset import (
+    StarImageDataset,
+    VALID_TTA_MODES,
+    create_test_dataloader,
+    get_eval_transforms,
+    load_fold_split,
+    load_test_index,
+)
+from noisy_star_image_classifier.model import SUPPORTED_BACKBONES
+from noisy_star_image_classifier.utils import (
+    IMAGENET_MEAN,
+    IMAGENET_STD,
+    apply_plot_style,
+    blend_probabilities,
+    compute_classification_metrics,
+    compute_score,
+    export_submission,
+    get_device,
+    load_checkpoint,
+    load_model_from_checkpoint,
+    plot_confusion_matrix,
+    predict_proba,
+    print_classification_metrics,
+    set_seed,
+    top_confusion_pairs,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the command-line parser for OOF evaluation and Kaggle submission export.
+
+    Configures checkpoint selection (`--checkpoints` and/or `--checkpoint-dirs`),
+    optional ensemble weights, deterministic TTA controls, output locations,
+    and dry-run runtime options.
+
+    Returns:
+        Configured ``argparse.ArgumentParser`` instance.
+    """
+    parser = argparse.ArgumentParser(
+        description="Evaluate saved checkpoints (OOF) and generate a validated Kaggle submission CSV."
+    )
+
+    # Checkpoint inputs & ensembling weights
+    parser.add_argument(
+        "--checkpoints",
+        type=Path,
+        nargs="*",
+        default=[],
+        help="Explicit list of .pt checkpoint paths (1, 5, or multi-backbone).",
+    )
+    parser.add_argument(
+        "--checkpoint-dirs",
+        type=Path,
+        nargs="*",
+        default=[],
+        help="Directories containing fold checkpoints discovered via --pattern.",
+    )
+    parser.add_argument(
+        "--pattern",
+        type=str,
+        default="fold_*_best.pt",
+        help="Glob pattern for --checkpoint-dirs (falls back to 'fold*_fine_tuning.pt' if empty).",
+    )
+    parser.add_argument(
+        "--weights",
+        type=float,
+        nargs="*",
+        default=None,
+        help="Optional positive ensemble weights per checkpoint or per --checkpoint-dirs group.",
+    )
+    parser.add_argument(
+        "--backbone",
+        type=str,
+        choices=SUPPORTED_BACKBONES,
+        default=None,
+        help="Optional backbone override when loading raw state_dict files without config.",
+    )
+    parser.add_argument(
+        "--fold",
+        type=int,
+        default=None,
+        help="Optional fold override when evaluating a single raw state_dict without config.",
+    )
+
+    # Paths & outputs
+    parser.add_argument("--data-dir", type=Path, default=REPO_ROOT / "data")
+    parser.add_argument("--metadata-dir", type=Path, default=None)
+    parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument("--submission-path", type=Path, default=None)
+    parser.add_argument("--run-name", type=str, default=None)
+    parser.add_argument(
+        "--save-probs",
+        action="store_true",
+        help="Save blended test probabilities to test_probabilities.npz for post-hoc blending.",
+    )
+
+    # Evaluation & TTA controls
+    parser.add_argument(
+        "--tta-mode",
+        type=str,
+        choices=sorted(VALID_TTA_MODES),
+        default="none",
+        help="Deterministic TTA symmetry mode for OOF and test inference.",
+    )
+    parser.add_argument(
+        "--benchmark-tta",
+        action="store_true",
+        help="Evaluate --tta-candidates on OOF and automatically pick the best mode for test.",
+    )
+    parser.add_argument(
+        "--tta-candidates",
+        type=str,
+        nargs="+",
+        choices=sorted(VALID_TTA_MODES),
+        default=["none", "mirror", "flips", "rot90", "d4"],
+        help="TTA modes benchmarked when --benchmark-tta is enabled.",
+    )
+    parser.add_argument("--skip-oof", action="store_true", help="Skip OOF validation evaluation.")
+    parser.add_argument("--skip-test", action="store_true", help="Skip test inference and CSV export.")
+    parser.add_argument("--num-classes", type=int, default=10)
+
+    # Runtime knobs
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--prefer-cpu", action="store_true")
+    parser.add_argument(
+        "--max-batches",
+        type=int,
+        default=None,
+        help="Cap evaluation/test batches for fast local CPU dry runs.",
+    )
+    return parser
+
+
+def _json_safe(obj: object) -> object:
+    """Recursively convert Paths, tensors, and NumPy scalars into JSON-safe primitives.
+
+    Args:
+        obj: Arbitrary Python object, container, path, or numeric scalar.
+
+    Returns:
+        JSON-serializable equivalent of ``obj``.
+    """
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().tolist()
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+def resolve_checkpoints_and_weights(
+    checkpoints: list[Path],
+    checkpoint_dirs: list[Path],
+    pattern: str = "fold_*_best.pt",
+    weights: list[float] | None = None,
+) -> tuple[list[Path], list[float]]:
+    """Resolve explicit and directory-discovered checkpoints alongside aligned weights.
+
+    When ``--checkpoint-dirs`` is passed and ``len(weights) == len(checkpoint_dirs)``,
+    applies each directory weight uniformly to all checkpoints discovered inside
+    that directory so multi-backbone ensemble weighting stays concise.
+
+    Args:
+        checkpoints: Explicit list of checkpoint file paths.
+        checkpoint_dirs: Directories scanned using ``pattern`` (falling back to
+            ``'fold*_fine_tuning.pt'`` if ``pattern`` matches nothing).
+        pattern: Glob pattern used inside each directory in ``checkpoint_dirs``.
+        weights: Optional sequence of positive weights matching either the final
+            checkpoint count or the number of ``checkpoint_dirs``.
+
+    Returns:
+        Tuple ``(resolved_paths, resolved_weights)`` of equal non-zero length.
+
+    Raises:
+        FileNotFoundError: If any explicit path or directory does not exist, or no
+            checkpoints are found.
+        ValueError: If ``weights`` length or values are invalid.
+    """
+    resolved: list[Path] = []
+    dir_groups: list[list[Path]] = []
+
+    for ckpt in checkpoints:
+        p = Path(ckpt).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {p}")
+        resolved.append(p)
+
+    for directory in checkpoint_dirs:
+        d = Path(directory).resolve()
+        if not d.is_dir():
+            raise FileNotFoundError(f"Checkpoint directory not found: {d}")
+        matches = sorted(d.glob(pattern))
+        if not matches and pattern == "fold_*_best.pt":
+            matches = sorted(d.glob("fold*_fine_tuning.pt"))
+        if not matches:
+            raise FileNotFoundError(
+                f"No checkpoints matching {pattern!r} (or 'fold*_fine_tuning.pt') in {d}."
+            )
+        dir_groups.append(matches)
+        resolved.extend(matches)
+
+    if not resolved:
+        raise FileNotFoundError(
+            "No checkpoints provided. Pass --checkpoints <file.pt ...> or --checkpoint-dirs <dir ...>."
+        )
+
+    # Deduplicate preserving order
+    unique_paths: list[Path] = []
+    seen: set[Path] = set()
+    for path in resolved:
+        if path not in seen:
+            seen.add(path)
+            unique_paths.append(path)
+
+    if weights is None:
+        return unique_paths, [1.0] * len(unique_paths)
+
+    if any(w <= 0.0 or not np.isfinite(w) for w in weights):
+        raise ValueError("All --weights values must be finite and strictly positive.")
+
+    if len(weights) == len(unique_paths):
+        return unique_paths, [float(w) for w in weights]
+
+    if not checkpoints and dir_groups and len(weights) == len(dir_groups):
+        expanded: list[float] = []
+        for grp, w in zip(dir_groups, weights):
+            expanded.extend([float(w)] * len(grp))
+        if len(expanded) == len(unique_paths):
+            return unique_paths, expanded
+
+    raise ValueError(
+        f"Received {len(weights)} weight(s) for {len(unique_paths)} checkpoint(s) "
+        f"and {len(dir_groups)} checkpoint dir(s); provide one weight per checkpoint or per dir."
+    )
+
+
+def inspect_checkpoint_specs(
+    checkpoint_paths: list[Path],
+    weights: list[float],
+    backbone_override: str | None = None,
+    fold_override: int | None = None,
+    default_num_classes: int = 10,
+) -> list[dict]:
+    """Read lightweight metadata from each checkpoint without keeping models in memory.
+
+    Args:
+        checkpoint_paths: Ordered list of checkpoint ``.pt`` files.
+        weights: Aligned positive ensemble weight for each checkpoint.
+        backbone_override: Optional backbone name fallback for raw state dicts.
+        fold_override: Optional fold fallback for a single raw state dict.
+        default_num_classes: Default number of classes if absent from ``config``.
+
+    Returns:
+        List of metadata dictionaries describing each checkpoint's path, weight,
+        backbone, fold, image size, and RGB normalization statistics.
+    """
+    specs: list[dict] = []
+    for path, weight in zip(checkpoint_paths, weights):
+        payload = load_checkpoint(path, model=None, device="cpu")
+        cfg = payload.get("config") or {}
+        backbone = backbone_override or cfg.get("backbone")
+        if not backbone:
+            raise ValueError(
+                f"Checkpoint {path} lacks 'backbone' in config; supply --backbone explicitly."
+            )
+        fold_val = cfg.get("fold") if cfg.get("fold") is not None else fold_override
+        mean = tuple(float(v) for v in cfg.get("mean", IMAGENET_MEAN))
+        std = tuple(float(v) for v in cfg.get("std", IMAGENET_STD))
+        specs.append(
+            {
+                "path": path,
+                "weight": float(weight),
+                "backbone": str(backbone),
+                "mode": str(cfg.get("mode", "unknown")),
+                "fold": int(fold_val) if fold_val is not None else None,
+                "num_classes": int(cfg.get("num_classes", default_num_classes)),
+                "dropout": float(cfg.get("dropout", 0.1)),
+                "image_size": int(cfg.get("image_size", 256)),
+                "normalization": str(cfg.get("normalization", "imagenet")),
+                "mean": mean,
+                "std": std,
+            }
+        )
+    return specs
+
+
+def _build_val_loader(
+    data_dir: Path,
+    metadata_dir: Path,
+    fold: int,
+    image_size: int,
+    mean: tuple[float, float, float],
+    std: tuple[float, float, float],
+    batch_size: int,
+    num_workers: int,
+    pin_memory: bool,
+) -> DataLoader:
+    """Build a deterministic validation DataLoader for one fixed CV fold.
+
+    Args:
+        data_dir: Root directory containing competition images.
+        metadata_dir: Directory containing ``folds.csv``.
+        fold: Zero-based validation fold index.
+        image_size: Input spatial resolution expected by the checkpoint.
+        mean: Per-channel RGB normalization mean stored with the checkpoint.
+        std: Per-channel RGB normalization std stored with the checkpoint.
+        batch_size: Evaluation batch size.
+        num_workers: Number of DataLoader worker processes.
+        pin_memory: Whether to enable pinned host memory for CUDA transfers.
+
+    Returns:
+        Unshuffled validation ``DataLoader`` yielding ``(images, labels, ids)``.
+    """
+    _, val_df = load_fold_split(metadata_dir, fold=fold, exclude_issues=None)
+    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std)
+    val_ds = StarImageDataset(
+        data_dir=data_dir,
+        df=val_df,
+        split="train",
+        transform=eval_tf,
+        labeled=True,
+        return_id=True,
+    )
+    return DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
+
+
+def evaluate_oof(
+    specs: list[dict],
+    data_dir: Path,
+    metadata_dir: Path,
+    device: torch.device,
+    tta_mode: str,
+    batch_size: int,
+    num_workers: int,
+    num_classes: int,
+    max_batches: int | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """Compute leak-free Out-Of-Fold predictions by evaluating each fold with its held-out checkpoints.
+
+    Args:
+        specs: Checkpoint metadata dictionaries produced by ``inspect_checkpoint_specs()``.
+        data_dir: Root directory containing competition images.
+        metadata_dir: Directory containing ``folds.csv``.
+        device: Active PyTorch compute device.
+        tta_mode: Deterministic TTA mode applied during validation inference.
+        batch_size: Validation batch size.
+        num_workers: DataLoader worker count.
+        num_classes: Number of target classes.
+        max_batches: Optional batch cap for dry runs.
+
+    Returns:
+        Tuple ``(oof_df, oof_summary)`` containing stacked per-sample OOF
+        predictions and global/per-fold classification metrics.
+
+    Raises:
+        ValueError: If no checkpoint carries a valid ``fold`` index.
+    """
+    by_fold: dict[int, list[dict]] = defaultdict(list)
+    for spec in specs:
+        if spec["fold"] is not None:
+            by_fold[spec["fold"]].append(spec)
+
+    if not by_fold:
+        raise ValueError(
+            "None of the supplied checkpoints specify a 'fold' in config. "
+            "Pass --fold <k> for a single checkpoint or pass --skip-oof."
+        )
+
+    pin_memory = device.type == "cuda"
+    oof_tables: list[pd.DataFrame] = []
+    per_fold_metrics: dict[str, dict] = {}
+
+    for fold in sorted(by_fold):
+        fold_specs = by_fold[fold]
+        loader_cache: dict[tuple, DataLoader] = {}
+        fold_probs_list: list[np.ndarray] = []
+        fold_weights: list[float] = []
+        ref_ids: list[str] | None = None
+        ref_labels: np.ndarray | None = None
+
+        for spec in fold_specs:
+            cache_key = (spec["image_size"], spec["mean"], spec["std"])
+            if cache_key not in loader_cache:
+                loader_cache[cache_key] = _build_val_loader(
+                    data_dir=data_dir,
+                    metadata_dir=metadata_dir,
+                    fold=fold,
+                    image_size=spec["image_size"],
+                    mean=spec["mean"],
+                    std=spec["std"],
+                    batch_size=batch_size,
+                    num_workers=num_workers,
+                    pin_memory=pin_memory,
+                )
+
+            model, _ = load_model_from_checkpoint(
+                spec["path"],
+                device=device,
+                backbone_override=spec["backbone"],
+                num_classes_override=spec["num_classes"],
+                dropout_override=spec["dropout"],
+            )
+            out = predict_proba(
+                model,
+                loader_cache[cache_key],
+                device=device,
+                tta_mode=tta_mode,
+                max_batches=max_batches,
+            )
+            del model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+            assert out["ids"] is not None and out["labels"] is not None
+            if ref_ids is None:
+                ref_ids = out["ids"]
+                ref_labels = out["labels"]
+            else:
+                assert out["ids"] == ref_ids, f"Validation ID mismatch on fold {fold}."
+                assert np.array_equal(out["labels"], ref_labels), f"Label mismatch on fold {fold}."
+
+            fold_probs_list.append(out["probs"])
+            fold_weights.append(spec["weight"])
+
+        assert ref_ids is not None and ref_labels is not None
+        blended_probs = blend_probabilities(fold_probs_list, weights=fold_weights)
+        preds = blended_probs.argmax(axis=1).astype(np.int64)
+        fold_metrics = compute_classification_metrics(ref_labels, preds)
+        per_fold_metrics[str(fold)] = {
+            "n_samples": int(len(ref_ids)),
+            "n_models": int(len(fold_specs)),
+            **fold_metrics,
+        }
+
+        fold_df = pd.DataFrame(
+            {
+                "id": ref_ids,
+                "fold": fold,
+                "label": ref_labels,
+                "pred": preds,
+            }
+        )
+        for c in range(num_classes):
+            fold_df[f"prob_{c}"] = blended_probs[:, c]
+        oof_tables.append(fold_df)
+
+    oof_df = pd.concat(oof_tables, ignore_index=True)
+    overall_metrics = compute_classification_metrics(
+        oof_df["label"].to_numpy(),
+        oof_df["pred"].to_numpy(),
+    )
+    summary = {
+        "tta_mode": tta_mode,
+        "folds_evaluated": sorted(by_fold),
+        "n_oof_samples": int(len(oof_df)),
+        "overall_metrics": overall_metrics,
+        "per_fold_metrics": per_fold_metrics,
+    }
+    return oof_df, summary
+
+
+def run_test_inference(
+    specs: list[dict],
+    data_dir: Path,
+    metadata_dir: Path,
+    device: torch.device,
+    tta_mode: str,
+    batch_size: int,
+    num_workers: int,
+    max_batches: int | None = None,
+) -> tuple[list[str], np.ndarray, list[str]]:
+    """Run blended test-set inference across all provided checkpoints with optional TTA.
+
+    Args:
+        specs: Checkpoint metadata dictionaries produced by ``inspect_checkpoint_specs()``.
+        data_dir: Root directory containing competition ``test/`` images.
+        metadata_dir: Directory containing ``test_index.csv``.
+        device: Active PyTorch compute device.
+        tta_mode: Deterministic TTA mode applied to every checkpoint.
+        batch_size: Test inference batch size.
+        num_workers: DataLoader worker count.
+        max_batches: Optional batch cap for fast local dry runs.
+
+    Returns:
+        Tuple ``(predicted_ids, blended_probs, full_expected_ids)`` aligned to
+        Kaggle submission ID order.
+    """
+    test_index_df = load_test_index(metadata_dir, data_dir=data_dir)
+    full_expected_ids = test_index_df["id"].astype(str).tolist()
+
+    pin_memory = device.type == "cuda"
+    loader_cache: dict[tuple, DataLoader] = {}
+    probs_list: list[np.ndarray] = []
+    weights: list[float] = []
+    ref_ids: list[str] | None = None
+
+    for idx, spec in enumerate(specs, start=1):
+        cache_key = (spec["image_size"], spec["mean"], spec["std"])
+        if cache_key not in loader_cache:
+            loader_cache[cache_key] = create_test_dataloader(
+                data_dir=data_dir,
+                metadata_dir=metadata_dir,
+                batch_size=batch_size,
+                image_size=spec["image_size"],
+                mean=spec["mean"],
+                std=spec["std"],
+                num_workers=num_workers,
+                pin_memory=pin_memory,
+            )
+
+        print(
+            f"[Test {idx}/{len(specs)}] {spec['backbone']} (fold={spec['fold']}, "
+            f"weight={spec['weight']:.3g}, tta={tta_mode}) <- {spec['path'].name}"
+        )
+        model, _ = load_model_from_checkpoint(
+            spec["path"],
+            device=device,
+            backbone_override=spec["backbone"],
+            num_classes_override=spec["num_classes"],
+            dropout_override=spec["dropout"],
+        )
+        out = predict_proba(
+            model,
+            loader_cache[cache_key],
+            device=device,
+            tta_mode=tta_mode,
+            max_batches=max_batches,
+        )
+        del model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        assert out["ids"] is not None
+        if ref_ids is None:
+            ref_ids = out["ids"]
+        else:
+            assert out["ids"] == ref_ids, f"Test ID order mismatch for checkpoint {spec['path']}."
+
+        probs_list.append(out["probs"])
+        weights.append(spec["weight"])
+
+    assert ref_ids is not None
+    blended_probs = blend_probabilities(probs_list, weights=weights)
+    return ref_ids, blended_probs, full_expected_ids
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Execute the OOF evaluation, multi-checkpoint ensembling, and Kaggle submission CLI.
+
+    Args:
+        argv: Optional sequence of command-line arguments; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        None. Writes evaluation reports, confusion matrices, optional test
+        probabilities, and the strictly validated ``submission.csv``.
+
+    Raises:
+        ValueError: If both ``--skip-oof`` and ``--skip-test`` are set or
+            validation checks fail.
+    """
+    args = build_parser().parse_args(argv)
+    if args.skip_oof and args.skip_test:
+        raise ValueError("Cannot pass both --skip-oof and --skip-test; nothing to run.")
+
+    apply_plot_style()
+    set_seed(args.seed)
+    device = get_device(prefer_cuda=not args.prefer_cpu)
+    metadata_dir = args.metadata_dir if args.metadata_dir is not None else args.data_dir / "metadata"
+
+    ckpt_paths, ckpt_weights = resolve_checkpoints_and_weights(
+        checkpoints=args.checkpoints,
+        checkpoint_dirs=args.checkpoint_dirs,
+        pattern=args.pattern,
+        weights=args.weights,
+    )
+    if args.fold is not None and len(ckpt_paths) > 1:
+        raise ValueError("--fold override can only be used with a single checkpoint.")
+
+    specs = inspect_checkpoint_specs(
+        checkpoint_paths=ckpt_paths,
+        weights=ckpt_weights,
+        backbone_override=args.backbone,
+        fold_override=args.fold,
+        default_num_classes=args.num_classes,
+    )
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_name = args.run_name or f"eval_{timestamp}"
+    output_dir = args.output_dir if args.output_dir is not None else REPO_ROOT / "submissions" / run_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+    submission_path = (
+        args.submission_path if args.submission_path is not None else output_dir / "submission.csv"
+    )
+
+    print(f"Output directory: {output_dir}")
+    print(f"Device: {device} | Checkpoints: {len(specs)}")
+
+    selected_tta = args.tta_mode
+    tta_benchmark: dict[str, float] | None = None
+    oof_summary: dict | None = None
+
+    if not args.skip_oof:
+        if args.benchmark_tta:
+            tta_benchmark = {}
+            best_oof_df: pd.DataFrame | None = None
+            best_oof_summary: dict | None = None
+            best_score = -1.0
+            for candidate in args.tta_candidates:
+                cand_df, cand_summary = evaluate_oof(
+                    specs=specs,
+                    data_dir=args.data_dir,
+                    metadata_dir=metadata_dir,
+                    device=device,
+                    tta_mode=candidate,
+                    batch_size=args.batch_size,
+                    num_workers=args.num_workers,
+                    num_classes=args.num_classes,
+                    max_batches=args.max_batches,
+                )
+                score = compute_score(
+                    cand_df["label"].to_numpy(),
+                    cand_df["pred"].to_numpy(),
+                    metric="weighted_f1",
+                )
+                tta_benchmark[candidate] = score
+                print(f"OOF TTA '{candidate}': weighted_f1 = {score:.4f}")
+                if score > best_score:
+                    best_score = score
+                    selected_tta = candidate
+                    best_oof_df = cand_df
+                    best_oof_summary = cand_summary
+            assert best_oof_df is not None and best_oof_summary is not None
+            oof_df, oof_summary = best_oof_df, best_oof_summary
+            print(f"\nSelected best TTA mode on OOF: '{selected_tta}' (weighted_f1={best_score:.4f})")
+        else:
+            oof_df, oof_summary = evaluate_oof(
+                specs=specs,
+                data_dir=args.data_dir,
+                metadata_dir=metadata_dir,
+                device=device,
+                tta_mode=selected_tta,
+                batch_size=args.batch_size,
+                num_workers=args.num_workers,
+                num_classes=args.num_classes,
+                max_batches=args.max_batches,
+            )
+
+        y_true = oof_df["label"].to_numpy()
+        y_pred = oof_df["pred"].to_numpy()
+        print(
+            f"\n=== OOF Evaluation ({len(oof_df)} images | folds={oof_summary['folds_evaluated']} | TTA={selected_tta}) ==="
+        )
+        print_classification_metrics(y_true, y_pred)
+
+        oof_df.to_csv(output_dir / "oof_predictions.csv", index=False)
+        plot_confusion_matrix(
+            y_true,
+            y_pred,
+            num_classes=args.num_classes,
+            normalize=False,
+            title=f"OOF Confusion Matrix (Counts, TTA={selected_tta})",
+            save_path=output_dir / "oof_confusion_matrix.png",
+            show=False,
+        )
+        plot_confusion_matrix(
+            y_true,
+            y_pred,
+            num_classes=args.num_classes,
+            normalize=True,
+            title=f"OOF Confusion Matrix (Normalized, TTA={selected_tta})",
+            save_path=output_dir / "oof_confusion_matrix_norm.png",
+            show=False,
+        )
+        top_conf = top_confusion_pairs(y_true, y_pred, num_classes=args.num_classes, top_k=15)
+        top_conf.to_csv(output_dir / "oof_top_confusions.csv", index=False)
+
+    submission_summary: dict | None = None
+    if not args.skip_test:
+        print(f"\n=== Test Inference (TTA={selected_tta}) ===")
+        test_ids, test_probs, full_expected_ids = run_test_inference(
+            specs=specs,
+            data_dir=args.data_dir,
+            metadata_dir=metadata_dir,
+            device=device,
+            tta_mode=selected_tta,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            max_batches=args.max_batches,
+        )
+
+        if args.max_batches is not None:
+            expected_ids = full_expected_ids[: len(test_ids)]
+            print(
+                f"[DRY RUN] --max-batches={args.max_batches}: validating {len(test_ids)}/"
+                f"{len(full_expected_ids)} test rows (do not submit dry-run CSV)."
+            )
+        else:
+            expected_ids = full_expected_ids
+
+        saved_sub, submission_summary = export_submission(
+            ids=test_ids,
+            preds_or_probs=test_probs,
+            output_path=submission_path,
+            expected_ids=expected_ids,
+            num_classes=args.num_classes,
+        )
+        print(f"\nValidated Kaggle submission saved to: {saved_sub} ({submission_summary['n_rows']} rows)")
+        print("Predicted test class distribution:")
+        for c in range(args.num_classes):
+            cnt = submission_summary["class_counts"][str(c)]
+            pct = submission_summary["class_percentages"][str(c)]
+            print(f"  Class {c}: {cnt:5d} ({pct:5.2f}%)")
+        if submission_summary["missing_classes"]:
+            print(f"WARNING: Missing predicted class(es): {submission_summary['missing_classes']}")
+
+        if args.save_probs:
+            probs_path = output_dir / "test_probabilities.npz"
+            np.savez_compressed(
+                probs_path,
+                ids=np.asarray(test_ids, dtype=str),
+                probs=test_probs,
+                checkpoints=np.asarray([str(s["path"]) for s in specs], dtype=str),
+                weights=np.asarray([s["weight"] for s in specs], dtype=np.float32),
+                tta_mode=np.asarray(selected_tta),
+            )
+            print(f"Saved blended test probabilities to: {probs_path}")
+
+    summary = {
+        "run_name": run_name,
+        "device": str(device),
+        "selected_tta_mode": selected_tta,
+        "tta_benchmark_weighted_f1": tta_benchmark,
+        "checkpoints": specs,
+        "oof_summary": oof_summary,
+        "submission_path": str(submission_path) if submission_summary is not None else None,
+        "submission_summary": submission_summary,
+        "dry_run": args.max_batches is not None,
+    }
+    (output_dir / "eval_summary.json").write_text(
+        json.dumps(_json_safe(summary), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(f"\nEvaluation artifacts saved to: {output_dir}")
+
+
+if __name__ == "__main__":
+    main()
