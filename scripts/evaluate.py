@@ -16,6 +16,7 @@ import argparse
 import json
 import sys
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -35,6 +36,7 @@ if str(SRC_DIR) not in sys.path:
 
 from noisy_star_image_classifier.dataset import (
     StarImageDataset,
+    VALID_TRAIN_ONLY_ISSUES,
     VALID_TTA_MODES,
     create_test_dataloader,
     get_eval_transforms,
@@ -151,6 +153,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="TTA modes benchmarked when --benchmark-tta is enabled.",
     )
     parser.add_argument("--skip-oof", action="store_true", help="Skip OOF validation evaluation.")
+    parser.add_argument(
+        "--exclude-val-issues",
+        type=str,
+        nargs="*",
+        choices=sorted(VALID_TRAIN_ONLY_ISSUES),
+        default=None,
+        help="Optional quality issues excluded from OOF validation using fold-aligned training thresholds.",
+    )
     parser.add_argument("--skip-test", action="store_true", help="Skip test inference and CSV export.")
     parser.add_argument("--num-classes", type=int, default=10)
 
@@ -338,8 +348,9 @@ def _build_val_loader(
     batch_size: int,
     num_workers: int,
     pin_memory: bool,
+    exclude_val_issues: Sequence[str] | None = None,
 ) -> DataLoader:
-    """Build a deterministic validation DataLoader for one fixed CV fold.
+    """Build a deterministic validation DataLoader for one CV fold.
 
     Args:
         data_dir: Root directory containing competition images.
@@ -351,11 +362,18 @@ def _build_val_loader(
         batch_size: Evaluation batch size.
         num_workers: Number of DataLoader worker processes.
         pin_memory: Whether to enable pinned host memory for CUDA transfers.
+        exclude_val_issues: Optional quality issue names excluded from validation
+            using fold-aligned training thresholds.
 
     Returns:
         Unshuffled validation ``DataLoader`` yielding ``(images, labels, ids)``.
     """
-    _, val_df = load_fold_split(metadata_dir, fold=fold, exclude_issues=None)
+    _, val_df = load_fold_split(
+        metadata_dir,
+        fold=fold,
+        exclude_issues=None,
+        exclude_val_issues=exclude_val_issues,
+    )
     eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std)
     val_ds = StarImageDataset(
         data_dir=data_dir,
@@ -383,6 +401,7 @@ def evaluate_oof(
     batch_size: int,
     num_workers: int,
     num_classes: int,
+    exclude_val_issues: Sequence[str] | None = None,
     max_batches: int | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """Compute leak-free Out-Of-Fold predictions by evaluating each fold with its held-out checkpoints.
@@ -396,6 +415,8 @@ def evaluate_oof(
         batch_size: Validation batch size.
         num_workers: DataLoader worker count.
         num_classes: Number of target classes.
+        exclude_val_issues: Optional quality issue names excluded from OOF validation
+            using each fold's training-derived thresholds.
         max_batches: Optional batch cap for dry runs.
 
     Returns:
@@ -441,6 +462,7 @@ def evaluate_oof(
                     batch_size=batch_size,
                     num_workers=num_workers,
                     pin_memory=pin_memory,
+                    exclude_val_issues=exclude_val_issues,
                 )
 
             model, _ = load_model_from_checkpoint(
@@ -665,6 +687,7 @@ def main(argv: list[str] | None = None) -> None:
                     batch_size=args.batch_size,
                     num_workers=args.num_workers,
                     num_classes=args.num_classes,
+                    exclude_val_issues=args.exclude_val_issues,
                     max_batches=args.max_batches,
                 )
                 score = compute_score(
@@ -692,6 +715,7 @@ def main(argv: list[str] | None = None) -> None:
                 batch_size=args.batch_size,
                 num_workers=args.num_workers,
                 num_classes=args.num_classes,
+                exclude_val_issues=args.exclude_val_issues,
                 max_batches=args.max_batches,
             )
 
@@ -779,6 +803,7 @@ def main(argv: list[str] | None = None) -> None:
         "run_name": run_name,
         "device": str(device),
         "selected_tta_mode": selected_tta,
+        "exclude_val_issues": list(args.exclude_val_issues) if args.exclude_val_issues else [],
         "tta_benchmark_weighted_f1": tta_benchmark,
         "checkpoints": specs,
         "oof_summary": oof_summary,

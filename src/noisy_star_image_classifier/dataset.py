@@ -45,15 +45,92 @@ VALID_AUGMENTATION_PRESETS: frozenset[str] = (
 VALID_TTA_MODES: frozenset[str] = frozenset({"none", "mirror", "flips", "rot90", "d4"})
 
 
+def _resolve_val_flagged_ids(
+    meta_dir: Path,
+    folds_df: pd.DataFrame,
+    val_df: pd.DataFrame,
+    fold: int,
+    requested: set[str],
+) -> set[str]:
+    """Identify validation image IDs matching requested quality issues using training-derived cutoffs.
+
+    Applies fold ``fold``'s training-set thresholds from ``cleaning_thresholds.csv``
+    to ``image_stats.csv`` for ``'high_noise'`` and ``'high_brightness'`` (preventing
+    validation quantile leakage) and checks multi-label near-duplicate groups in
+    ``folds_df`` for ``'label_conflict'``.
+
+    Args:
+        meta_dir: Directory containing ``cleaning_thresholds.csv`` and ``image_stats.csv``.
+        folds_df: Full CV folds DataFrame containing ``'id'``, ``'label'``, and ``'group_id'``.
+        val_df: Validation-fold subset DataFrame to screen.
+        fold: Zero-based validation fold index whose training thresholds are applied.
+        requested: Non-empty set of issue names validated against ``VALID_TRAIN_ONLY_ISSUES``.
+
+    Returns:
+        Set of string image IDs from ``val_df`` flagged by at least one issue in ``requested``.
+
+    Raises:
+        ValueError: If no threshold row exists for ``fold`` in ``cleaning_thresholds.csv``.
+    """
+    flagged_ids: set[str] = set()
+
+    if "high_noise" in requested or "high_brightness" in requested:
+        thr_df = pd.read_csv(meta_dir / "cleaning_thresholds.csv")
+        thr_rows = thr_df.loc[thr_df["fold"] == fold]
+        if thr_rows.empty:
+            raise ValueError(
+                f"No threshold entry found for fold {fold} in {meta_dir / 'cleaning_thresholds.csv'}."
+            )
+        noise_thr = float(thr_rows.iloc[0]["noise_threshold"])
+        bright_thr = float(thr_rows.iloc[0]["brightness_threshold"])
+
+        stats_df = pd.read_csv(meta_dir / "image_stats.csv", dtype={"id": str})
+        val_stats = val_df[["id"]].merge(
+            stats_df[["id", "noise_est", "brightness"]],
+            on="id",
+            how="left",
+            validate="one_to_one",
+        )
+        if "high_noise" in requested:
+            flagged_ids.update(val_stats.loc[val_stats["noise_est"] > noise_thr, "id"].tolist())
+        if "high_brightness" in requested:
+            flagged_ids.update(val_stats.loc[val_stats["brightness"] > bright_thr, "id"].tolist())
+
+    if "label_conflict" in requested:
+        labels_per_group = folds_df.groupby("group_id")["label"].nunique()
+        conflict_groups = set(labels_per_group[labels_per_group > 1].index)
+        flagged_ids.update(val_df.loc[val_df["group_id"].isin(conflict_groups), "id"].tolist())
+
+    return flagged_ids
+
+
 def load_fold_split(
     metadata_dir: Path,
     fold: int,
     exclude_issues: Sequence[str] | None = None,
+    exclude_val_issues: Sequence[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Load `(train_df, val_df)` for a given CV `fold` with optional train-only cleaning filters.
+    """Load ``(train_df, val_df)`` for a CV fold with optional train/validation quality filters.
 
-    Validation folds remain strictly fixed; any flags specified in `exclude_issues`
-    are removed from `train_df` only.
+    Filters ``train_df`` using fold-specific ``train_only`` rows from
+    ``data_quality.csv`` when ``exclude_issues`` is provided, and optionally
+    filters ``val_df`` using the fold's training-derived thresholds from
+    ``cleaning_thresholds.csv`` when ``exclude_val_issues`` is provided.
+
+    Args:
+        metadata_dir: Directory containing ``folds.csv``, ``data_quality.csv``,
+            ``cleaning_thresholds.csv``, and ``image_stats.csv``.
+        fold: Zero-based cross-validation fold index.
+        exclude_issues: Optional quality issue names to drop from ``train_df`` only.
+        exclude_val_issues: Optional quality issue names to drop from ``val_df`` only
+            (evaluated strictly with fold ``fold``'s training thresholds).
+
+    Returns:
+        Tuple ``(train_df, val_df)`` with disjoint image IDs and disjoint duplicate groups.
+
+    Raises:
+        ValueError: If ``fold`` is invalid, any issue name is unknown, or filtering
+            empties ``train_df`` or ``val_df``.
     """
     meta_dir = Path(metadata_dir)
     folds_df = pd.read_csv(meta_dir / "folds.csv", dtype={"id": str, "group_id": str})
@@ -62,11 +139,11 @@ def load_fold_split(
     if fold not in available_folds:
         raise ValueError(f"Invalid fold {fold!r}; expected one of {available_folds}.")
 
-    # Partition into training split (all other folds) and fixed validation fold
+    # Partition into training split (all other folds) and validation fold
     train_df = folds_df[folds_df["fold"] != fold].copy().reset_index(drop=True)
     val_df = folds_df[folds_df["fold"] == fold].copy().reset_index(drop=True)
 
-    # Optionally exclude train_only quality-flagged images for this specific fold
+    # Optionally exclude train_only quality-flagged images from train_df
     if exclude_issues:
         requested = set(exclude_issues)
         unknown = requested - VALID_TRAIN_ONLY_ISSUES
@@ -89,6 +166,30 @@ def load_fold_split(
             f"Validation leakage detected for fold {fold} with issues {sorted(requested)}."
         )
         train_df = train_df[~train_df["id"].isin(flagged_ids)].reset_index(drop=True)
+        if train_df.empty:
+            raise ValueError(f"Filtering train_df with exclude_issues={sorted(requested)} left 0 rows.")
+
+    # Optionally exclude quality-flagged outliers from val_df using fold-aligned training cutoffs
+    if exclude_val_issues:
+        val_requested = set(exclude_val_issues)
+        val_unknown = val_requested - VALID_TRAIN_ONLY_ISSUES
+        if val_unknown:
+            raise ValueError(
+                f"Unknown validation issue(s): {sorted(val_unknown)}. "
+                f"Valid choices: {sorted(VALID_TRAIN_ONLY_ISSUES)}."
+            )
+        val_flagged_ids = _resolve_val_flagged_ids(
+            meta_dir=meta_dir,
+            folds_df=folds_df,
+            val_df=val_df,
+            fold=fold,
+            requested=val_requested,
+        )
+        val_df = val_df[~val_df["id"].isin(val_flagged_ids)].reset_index(drop=True)
+        if val_df.empty:
+            raise ValueError(
+                f"Filtering val_df with exclude_val_issues={sorted(val_requested)} left 0 rows."
+            )
 
     # Anti-leakage guardrails: disjoint image IDs and disjoint near-duplicate groups
     assert set(train_df["id"]).isdisjoint(set(val_df["id"]))
@@ -542,6 +643,7 @@ def create_fold_dataloaders(
     image_size: int = 256,
     augmentation: str | Sequence[str] = "geometric",
     exclude_issues: Sequence[str] | None = None,
+    exclude_val_issues: Sequence[str] | None = None,
     normalization: str = "imagenet",
     num_classes: int = 10,
     num_workers: int = 0,
@@ -551,11 +653,44 @@ def create_fold_dataloaders(
     seed: int = 42,
     **augmentation_kwargs,
 ) -> tuple[DataLoader, DataLoader, dict]:
-    """Build reproducible `(train_loader, val_loader, split_info)` for a single CV fold.
+    """Build reproducible ``(train_loader, val_loader, split_info)`` for a single CV fold.
 
-    Extra keyword arguments (`augmentation_kwargs`) are forwarded directly to `get_train_transforms()`.
+    Supports independent train-split filtering (``exclude_issues``) and
+    leak-free validation-split filtering (``exclude_val_issues``). Extra keyword
+    arguments (``augmentation_kwargs``) are forwarded directly to
+    ``get_train_transforms()``.
+
+    Args:
+        data_dir: Root directory containing competition ``train/`` PNG images.
+        metadata_dir: Directory containing exported EDA metadata CSV tables.
+        fold: Zero-based cross-validation fold index.
+        batch_size: Mini-batch size for ``train_loader``.
+        eval_batch_size: Optional mini-batch size for ``val_loader`` (defaults to ``batch_size``).
+        image_size: Target square spatial resolution in pixels.
+        augmentation: Augmentation preset shortcut or sequence of atomic family names.
+        exclude_issues: Optional quality flags removed from ``train_df`` only.
+        exclude_val_issues: Optional quality flags removed from ``val_df`` only
+            using fold-aligned training thresholds.
+        normalization: Normalization mode (``'imagenet'`` or ``'dataset'``).
+        num_classes: Total number of target classes.
+        num_workers: Number of DataLoader background worker processes.
+        pin_memory: Optional CUDA pinned-memory override; defaults to ``torch.cuda.is_available()``.
+        drop_last: Whether ``train_loader`` drops an incomplete trailing mini-batch.
+        val_return_id: Whether ``val_loader`` yields ``(image, label, id)`` triples.
+        seed: Base random seed combined with ``fold`` for deterministic shuffling.
+        **augmentation_kwargs: Per-transform overrides forwarded to ``get_train_transforms()``.
+
+    Returns:
+        Tuple ``(train_loader, val_loader, split_info)`` where ``split_info``
+        records sample counts, active exclusion lists, normalization statistics,
+        per-class counts, and balanced class weights.
     """
-    train_df, val_df = load_fold_split(metadata_dir, fold=fold, exclude_issues=exclude_issues)
+    train_df, val_df = load_fold_split(
+        metadata_dir,
+        fold=fold,
+        exclude_issues=exclude_issues,
+        exclude_val_issues=exclude_val_issues,
+    )
     mean, std = get_normalization_stats(
         normalization=normalization,
         metadata_dir=metadata_dir,
@@ -621,6 +756,7 @@ def create_fold_dataloaders(
         "n_train": len(train_df),
         "n_val": len(val_df),
         "exclude_issues": list(exclude_issues) if exclude_issues else [],
+        "exclude_val_issues": list(exclude_val_issues) if exclude_val_issues else [],
         "normalization": normalization,
         "mean": mean,
         "std": std,

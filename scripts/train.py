@@ -177,6 +177,15 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         choices=sorted(VALID_TRAIN_ONLY_ISSUES),
         default=None,
+        help="Optional quality issues excluded from the training split only.",
+    )
+    parser.add_argument(
+        "--exclude-val-issues",
+        type=str,
+        nargs="*",
+        choices=sorted(VALID_TRAIN_ONLY_ISSUES),
+        default=None,
+        help="Optional quality issues excluded from the validation split using training-fold thresholds.",
     )
     parser.add_argument(
         "--tta-mode",
@@ -403,6 +412,7 @@ def train_fold(
         image_size=args.image_size,
         augmentation=augmentation,
         exclude_issues=args.exclude_issues,
+        exclude_val_issues=args.exclude_val_issues,
         normalization=args.normalization,
         num_classes=args.num_classes,
         num_workers=args.num_workers,
@@ -480,6 +490,7 @@ def train_fold(
             "mean": list(split_info["mean"]),
             "std": list(split_info["std"]),
             "exclude_issues": split_info["exclude_issues"],
+            "exclude_val_issues": split_info["exclude_val_issues"],
             "augmentation": augmentation,
             "metric": args.metric,
             "seed": args.seed,
@@ -566,6 +577,7 @@ def train_fold(
         "mean": list(split_info["mean"]),
         "std": list(split_info["std"]),
         "exclude_issues": split_info["exclude_issues"],
+        "exclude_val_issues": split_info["exclude_val_issues"],
         "augmentation": augmentation,
         "tta_mode": args.tta_mode,
         "metric": args.metric,
