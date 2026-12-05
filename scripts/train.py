@@ -188,6 +188,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional quality issues excluded from the validation split using training-fold thresholds.",
     )
     parser.add_argument(
+        "--pseudo-labels",
+        type=Path,
+        default=None,
+        help="Optional pseudo_labels.csv path merged strictly into training splits (off by default).",
+    )
+    parser.add_argument(
+        "--pseudo-min-confidence",
+        type=float,
+        default=None,
+        help="Optional runtime minimum confidence cutoff applied to --pseudo-labels.",
+    )
+    parser.add_argument(
+        "--pseudo-max-per-class",
+        type=int,
+        default=None,
+        help="Optional maximum pseudo-labeled samples retained per class.",
+    )
+    parser.add_argument(
+        "--pseudo-weight",
+        type=float,
+        default=0.5,
+        help="Relative loss weight assigned to pseudo-labeled samples vs. 1.0 for gold labels (default: 0.5).",
+    )
+    parser.add_argument(
+        "--pseudo-confidence-weighting",
+        action="store_true",
+        help="Scale each pseudo-label sample weight by its teacher confidence score.",
+    )
+    parser.add_argument(
         "--tta-mode",
         type=str,
         choices=sorted(VALID_TTA_MODES),
@@ -413,12 +442,24 @@ def train_fold(
         augmentation=augmentation,
         exclude_issues=args.exclude_issues,
         exclude_val_issues=args.exclude_val_issues,
+        pseudo_labels_path=args.pseudo_labels,
+        pseudo_min_confidence=args.pseudo_min_confidence,
+        pseudo_max_per_class=args.pseudo_max_per_class,
+        pseudo_weight=args.pseudo_weight,
+        pseudo_confidence_weighting=args.pseudo_confidence_weighting,
         normalization=args.normalization,
         num_classes=args.num_classes,
         num_workers=args.num_workers,
         val_return_id=True,
         seed=args.seed,
     )
+    if split_info["n_pseudo_train"] > 0:
+        print(
+            f"Fold {fold} training set: {split_info['n_gold_train']} gold + "
+            f"{split_info['n_pseudo_train']} pseudo = {split_info['n_train']} images "
+            f"(val={split_info['n_val']} | pseudo_weight={split_info['pseudo_weight']}, "
+            f"conf_weighted={split_info['pseudo_confidence_weighting']})"
+        )
 
     weight_tensor = split_info["class_weights"].to(device) if args.use_class_weights else None
     criterion = nn.CrossEntropyLoss(weight=weight_tensor, label_smoothing=args.label_smoothing)
@@ -491,6 +532,13 @@ def train_fold(
             "std": list(split_info["std"]),
             "exclude_issues": split_info["exclude_issues"],
             "exclude_val_issues": split_info["exclude_val_issues"],
+            "pseudo_labels_path": split_info["pseudo_labels_path"],
+            "pseudo_min_confidence": split_info["pseudo_min_confidence"],
+            "pseudo_max_per_class": split_info["pseudo_max_per_class"],
+            "pseudo_weight": split_info["pseudo_weight"],
+            "pseudo_confidence_weighting": split_info["pseudo_confidence_weighting"],
+            "n_gold_train": split_info["n_gold_train"],
+            "n_pseudo_train": split_info["n_pseudo_train"],
             "augmentation": augmentation,
             "metric": args.metric,
             "seed": args.seed,
@@ -578,6 +626,13 @@ def train_fold(
         "std": list(split_info["std"]),
         "exclude_issues": split_info["exclude_issues"],
         "exclude_val_issues": split_info["exclude_val_issues"],
+        "pseudo_labels_path": split_info["pseudo_labels_path"],
+        "pseudo_min_confidence": split_info["pseudo_min_confidence"],
+        "pseudo_max_per_class": split_info["pseudo_max_per_class"],
+        "pseudo_weight": split_info["pseudo_weight"],
+        "pseudo_confidence_weighting": split_info["pseudo_confidence_weighting"],
+        "n_gold_train": split_info["n_gold_train"],
+        "n_pseudo_train": split_info["n_pseudo_train"],
         "augmentation": augmentation,
         "tta_mode": args.tta_mode,
         "metric": args.metric,
@@ -607,6 +662,8 @@ def train_fold(
     fold_summary = {
         "fold": fold,
         "n_train": split_info["n_train"],
+        "n_gold_train": split_info["n_gold_train"],
+        "n_pseudo_train": split_info["n_pseudo_train"],
         "n_val": split_info["n_val"],
         "best_mode": best_mode,
         "tta_mode": args.tta_mode,
