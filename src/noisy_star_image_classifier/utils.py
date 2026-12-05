@@ -3763,3 +3763,43 @@ def plot_pseudo_label_summary(
         plt.show()
     else:
         plt.close(fig)
+
+
+def next_version_name(
+    parent_dir: Path | str,
+    prefix: str = "pseudo_v",
+    start: int = 1,
+) -> str:
+    """Return the next unused integer-suffixed subdirectory name under ``parent_dir``.
+
+    Scans existing subdirectories matching ``^{prefix}(\\d+)$`` and increments the
+    highest integer suffix by one so repeated runs never overwrite previous exports.
+
+    Args:
+        parent_dir: Parent directory containing versioned run folders.
+        prefix: Leading folder-name prefix placed before the version integer.
+        start: Initial version number used when no matching folders exist yet.
+
+    Returns:
+        Next unused folder name string (for example ``'pseudo_v1'`` or ``'pseudo_v2'``).
+
+    Raises:
+        ValueError: If ``prefix`` is empty or ``start < 0``.
+    """
+    if not prefix:
+        raise ValueError("prefix must be a non-empty string.")
+    if start < 0:
+        raise ValueError(f"start must be >= 0; got {start}.")
+
+    root = Path(parent_dir)
+    if not root.is_dir():
+        return f"{prefix}{start}"
+
+    pattern = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+    versions = [
+        int(match.group(1))
+        for item in root.iterdir()
+        if item.is_dir() and (match := pattern.match(item.name)) is not None
+    ]
+    next_idx = max(versions) + 1 if versions else start
+    return f"{prefix}{next_idx}"

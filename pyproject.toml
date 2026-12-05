@@ -1,6 +1,6 @@
 [project]
 name = "noisy-star-image-classifier"
-version = "1.0.0"
+version = "1.1.0"
 description = "Multi-class image classification of noisy 256x256 astronomical telescope imagery for the Mission: Flying SPAGHETTI Kaggle challenge."
 readme = "README.md"
 authors = [
