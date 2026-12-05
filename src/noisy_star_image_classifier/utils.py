@@ -1567,7 +1567,8 @@ def compute_classification_metrics(
 def _unpack_labeled_batch(batch: tuple) -> tuple[torch.Tensor, torch.Tensor]:
     """Extract ``(images, labels)`` from a labeled DataLoader batch tuple.
 
-    Supports both standard ``(x, y)`` batches and OOF ``(x, y, ids)`` batches.
+    Supports standard ``(x, y)``, weighted ``(x, y, w)``, OOF ``(x, y, ids)``,
+    and ``(x, y, w, ids)`` batches.
 
     Args:
         batch: Tuple yielded by a labeled PyTorch ``DataLoader``.
@@ -1581,6 +1582,85 @@ def _unpack_labeled_batch(batch: tuple) -> tuple[torch.Tensor, torch.Tensor]:
     if len(batch) < 2:
         raise ValueError(f"Expected labeled batch of length >= 2; got {len(batch)}.")
     return batch[0], batch[1]
+
+
+def _unpack_training_batch(
+    batch: tuple,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Extract ``(images, labels, sample_weights)`` from a training DataLoader batch.
+
+    Detects optional per-sample float weights in ``batch[2]`` while ignoring
+    non-tensor metadata such as string sample IDs.
+
+    Args:
+        batch: Tuple yielded by a training PyTorch ``DataLoader``.
+
+    Returns:
+        Tuple ``(images, labels, sample_weights_or_none)``.
+
+    Raises:
+        ValueError: If ``batch`` contains fewer than two elements.
+    """
+    if len(batch) < 2:
+        raise ValueError(f"Expected training batch of length >= 2; got {len(batch)}.")
+    weights = batch[2] if (len(batch) >= 3 and isinstance(batch[2], torch.Tensor)) else None
+    return batch[0], batch[1], weights
+
+
+def _compute_weighted_loss(
+    criterion: nn.Module,
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    sample_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute scalar batch loss with optional per-sample weights.
+
+    Falls back directly to ``criterion(logits, targets)`` when ``sample_weights``
+    is ``None``. For ``nn.CrossEntropyLoss`` with sample weights, computes exact
+    per-sample cross-entropy (preserving class ``weight``, ``ignore_index``, and
+    ``label_smoothing``) normalized by total effective weight.
+
+    Args:
+        criterion: Loss module (typically ``nn.CrossEntropyLoss``).
+        logits: Predicted raw class logits of shape ``(B, C)``.
+        targets: Ground-truth or pseudo-label class indices of shape ``(B,)``.
+        sample_weights: Optional non-negative per-sample weight tensor of shape ``(B,)``.
+
+    Returns:
+        Scalar loss tensor ready for backpropagation.
+
+    Raises:
+        ValueError: If ``sample_weights`` is provided for an unsupported criterion
+            that does not emit per-sample losses.
+    """
+    if sample_weights is None:
+        return criterion(logits, targets)
+
+    if isinstance(criterion, nn.CrossEntropyLoss):
+        per_sample = F.cross_entropy(
+            logits,
+            targets,
+            weight=criterion.weight,
+            ignore_index=criterion.ignore_index,
+            reduction="none",
+            label_smoothing=criterion.label_smoothing,
+        )
+        w = sample_weights.to(device=logits.device, dtype=per_sample.dtype)
+        if criterion.weight is not None:
+            class_w = criterion.weight.to(device=logits.device, dtype=per_sample.dtype)[targets]
+            denom = (class_w * w).sum().clamp_min(1e-8)
+        else:
+            denom = w.sum().clamp_min(1e-8)
+        return (per_sample * w).sum() / denom
+
+    raw_loss = criterion(logits, targets)
+    if raw_loss.ndim == 1 and raw_loss.shape[0] == targets.shape[0]:
+        w = sample_weights.to(device=logits.device, dtype=raw_loss.dtype)
+        return (raw_loss * w).sum() / w.sum().clamp_min(1e-8)
+    raise ValueError(
+        f"Sample weights require nn.CrossEntropyLoss or a criterion returning per-sample (B,) losses; "
+        f"got {type(criterion).__name__} returning shape {tuple(raw_loss.shape)}."
+    )
 
 
 def plot_history(
@@ -1689,13 +1769,15 @@ def train_one_epoch(
     for batch_idx, batch in enumerate(loader):
         if max_batches is not None and batch_idx >= max_batches:
             break
-        x, y = _unpack_labeled_batch(batch)
+        x, y, sample_weights = _unpack_training_batch(batch)
         x = x.to(device, non_blocking=non_blocking)
         y = y.to(device, non_blocking=non_blocking)
+        if sample_weights is not None:
+            sample_weights = sample_weights.to(device, non_blocking=non_blocking)
 
         with torch.autocast(device_type=device.type, enabled=use_amp):
             logits = model(x)
-            loss = criterion(logits, y)
+            loss = _compute_weighted_loss(criterion, logits, y, sample_weights)
 
         optimizer.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
@@ -3318,3 +3400,406 @@ def plot_attention_masks(
         plt.show()
     else:
         plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Semi-supervised pseudo-labeling generation and diagnostics
+# ---------------------------------------------------------------------------
+
+
+def load_test_probabilities(path: Path | str) -> dict:
+    """Load and validate a cached test probability archive produced by ``evaluate.py``.
+
+    Reads ``ids`` and ``probs`` arrays (plus optional checkpoint metadata) from a
+    ``.npz`` file generated with ``--save-probs``, ensuring finite probabilities
+    and unique string image identifiers aligned row-for-row.
+
+    Args:
+        path: Path to a ``test_probabilities.npz`` archive.
+
+    Returns:
+        Dictionary containing ``'ids'`` (``list[str]``), ``'probs'``
+        (``float32`` array of shape ``(N, C)``), ``'checkpoints'`` (``list[str]``),
+        ``'weights'`` (``list[float]``), ``'tta_mode'`` (``str | None``), and
+        ``'path'`` (resolved string path).
+
+    Raises:
+        FileNotFoundError: If ``path`` does not exist.
+        ValueError: If required arrays are missing, malformed, contain non-finite
+            values, or contain duplicate IDs.
+    """
+    npz_path = Path(path)
+    if not npz_path.is_file():
+        raise FileNotFoundError(f"Test probability archive not found: {npz_path}")
+
+    with np.load(npz_path, allow_pickle=False) as data:
+        if "ids" not in data or "probs" not in data:
+            raise ValueError(
+                f"Archive {npz_path} must contain 'ids' and 'probs' arrays; "
+                f"found keys {sorted(data.files)}."
+            )
+        ids = [str(item) for item in data["ids"].tolist()]
+        probs = np.asarray(data["probs"], dtype=np.float32)
+        checkpoints = [str(item) for item in data["checkpoints"].tolist()] if "checkpoints" in data else []
+        weights = [float(item) for item in data["weights"].tolist()] if "weights" in data else []
+        tta_mode = str(data["tta_mode"].item()) if "tta_mode" in data else None
+
+    if probs.ndim != 2 or probs.shape[0] == 0 or probs.shape[1] < 2:
+        raise ValueError(
+            f"Expected 2D probability matrix (N >= 1, C >= 2) in {npz_path}; got {probs.shape}."
+        )
+    if len(ids) != probs.shape[0]:
+        raise ValueError(
+            f"ID count ({len(ids)}) does not match probability rows ({probs.shape[0]}) in {npz_path}."
+        )
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"Duplicate image IDs found in {npz_path}.")
+    if not np.isfinite(probs).all():
+        raise ValueError(f"Non-finite values found in probability matrix of {npz_path}.")
+
+    return {
+        "ids": ids,
+        "probs": probs,
+        "checkpoints": checkpoints,
+        "weights": weights,
+        "tta_mode": tta_mode,
+        "path": str(npz_path),
+    }
+
+
+def align_teacher_archives(
+    archives: Sequence[dict],
+) -> tuple[list[str], list[np.ndarray]]:
+    """Verify and align multiple teacher probability archives onto a shared ID order.
+
+    Ensures all teacher archives cover the exact same set of test image IDs and
+    number of classes, reordering rows when needed so every probability matrix
+    aligns 1-to-1 with the first archive's ID order.
+
+    Args:
+        archives: Non-empty sequence of dictionaries returned by ``load_test_probabilities()``.
+
+    Returns:
+        Tuple ``(reference_ids, aligned_probs_list)`` where every probability array
+        shares identical row ordering matching ``reference_ids`` and identical column count.
+
+    Raises:
+        ValueError: If ``archives`` is empty, ID sets differ across teachers, or
+            class dimensions mismatch.
+    """
+    if not archives:
+        raise ValueError("At least one teacher probability archive is required.")
+
+    ref_ids = list(archives[0]["ids"])
+    ref_set = set(ref_ids)
+    ref_classes = archives[0]["probs"].shape[1]
+    aligned_probs: list[np.ndarray] = [archives[0]["probs"]]
+
+    for archive in archives[1:]:
+        probs = archive["probs"]
+        if probs.shape[1] != ref_classes:
+            raise ValueError(
+                f"Class count mismatch in {archive['path']}: got {probs.shape[1]}, expected {ref_classes}."
+            )
+        cur_ids = archive["ids"]
+        if cur_ids == ref_ids:
+            aligned_probs.append(probs)
+        elif set(cur_ids) == ref_set:
+            idx_map = {img_id: idx for idx, img_id in enumerate(cur_ids)}
+            order = [idx_map[img_id] for img_id in ref_ids]
+            aligned_probs.append(probs[order])
+        else:
+            raise ValueError(
+                f"Test ID set mismatch between {archives[0]['path']} and {archive['path']}."
+            )
+
+    return ref_ids, aligned_probs
+
+
+def build_pseudo_labels(
+    probs_list: Sequence[np.ndarray],
+    ids: Sequence[str],
+    weights: Sequence[float] | None = None,
+    min_confidence: float = 0.95,
+    min_margin: float = 0.0,
+    require_agreement: bool = False,
+    max_per_class: int | None = None,
+    split: str = "test",
+    expected_ids: Sequence[str] | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """Filter blended teacher test probabilities into high-confidence pseudo-labels.
+
+    Averages one or more teacher probability matrices via ``blend_probabilities()``
+    and retains samples whose top-1 probability meets ``min_confidence``, whose
+    top-1 minus top-2 gap meets ``min_margin``, and (optionally) whose individual
+    teachers all agree on the predicted class. Optionally caps accepted samples
+    per class by descending confidence to preserve class balance.
+
+    Args:
+        probs_list: Non-empty sequence of aligned ``(N, C)`` teacher probability matrices.
+        ids: Ordered sequence of ``N`` unique unlabeled sample IDs aligned with ``probs_list``.
+        weights: Optional non-negative teacher blending weights aligned with ``probs_list``.
+        min_confidence: Minimum blended top-1 probability in ``(0.0, 1.0]``.
+        min_margin: Minimum top-1 minus top-2 probability margin in ``[0.0, 1.0]``.
+        require_agreement: If True and multiple teachers are supplied, require every
+            teacher's argmax prediction to match the blended prediction.
+        max_per_class: Optional positive cap on retained pseudo-labels per class
+            (keeps the highest-confidence samples within each class).
+        split: Subdirectory name under ``data_dir`` used to construct ``relative_path``.
+        expected_ids: Optional set/sequence of valid competition test IDs; raises
+            ``ValueError`` if any ID in ``ids`` is not a valid member.
+
+    Returns:
+        Tuple ``(pseudo_df, summary)`` where ``pseudo_df`` has columns
+        ``['id', 'label', 'confidence', 'margin', 'teacher_agreement', 'relative_path', 'is_pseudo']``
+        sorted deterministically by ``'id'``, and ``summary`` reports acceptance
+        rates, confidence sweep counts, and per-class breakdowns.
+
+    Raises:
+        ValueError: If thresholds, caps, IDs, or probability matrices are invalid.
+    """
+    if not 0.0 < min_confidence <= 1.0:
+        raise ValueError(f"min_confidence must lie in (0.0, 1.0]; got {min_confidence}.")
+    if not 0.0 <= min_margin <= 1.0:
+        raise ValueError(f"min_margin must lie in [0.0, 1.0]; got {min_margin}.")
+    if max_per_class is not None and max_per_class < 1:
+        raise ValueError(f"max_per_class must be >= 1 or None; got {max_per_class}.")
+
+    id_list = [str(item) for item in ids]
+    if len(set(id_list)) != len(id_list):
+        raise ValueError("Candidate IDs passed to build_pseudo_labels() must be unique.")
+    if expected_ids is not None:
+        valid_set = {str(item) for item in expected_ids}
+        unknown_ids = set(id_list) - valid_set
+        if unknown_ids:
+            sample_bad = sorted(unknown_ids)[:5]
+            raise ValueError(
+                f"Found {len(unknown_ids)} unexpected ID(s) outside expected_ids (e.g. {sample_bad})."
+            )
+
+    blended = blend_probabilities(probs_list, weights=weights)
+    n_samples, num_classes = blended.shape
+    if len(id_list) != n_samples:
+        raise ValueError(
+            f"Length of ids ({len(id_list)}) does not match probability rows ({n_samples})."
+        )
+
+    preds = blended.argmax(axis=1).astype(np.int64)
+    part = np.partition(blended, kth=num_classes - 2, axis=1)
+    top1 = part[:, -1].astype(np.float32)
+    top2 = part[:, -2].astype(np.float32)
+    margins = (top1 - top2).astype(np.float32)
+
+    n_teachers = len(probs_list)
+    if n_teachers > 1:
+        teacher_preds = np.stack(
+            [np.asarray(arr, dtype=np.float32).argmax(axis=1) for arr in probs_list],
+            axis=0,
+        )
+        agreement_frac = (teacher_preds == preds[None, :]).mean(axis=0).astype(np.float32)
+        all_agree = np.all(teacher_preds == preds[None, :], axis=0)
+    else:
+        agreement_frac = np.ones(n_samples, dtype=np.float32)
+        all_agree = np.ones(n_samples, dtype=bool)
+
+    mask = (top1 >= min_confidence) & (margins >= min_margin)
+    if require_agreement and n_teachers > 1:
+        mask &= all_agree
+
+    accepted_idx = np.flatnonzero(mask)
+    pseudo_df = pd.DataFrame(
+        {
+            "id": [id_list[i] for i in accepted_idx],
+            "label": preds[accepted_idx].astype(np.int64),
+            "confidence": top1[accepted_idx].astype(np.float32),
+            "margin": margins[accepted_idx].astype(np.float32),
+            "teacher_agreement": agreement_frac[accepted_idx].astype(np.float32),
+            "relative_path": [f"{split}/{id_list[i]}.png" for i in accepted_idx],
+            "is_pseudo": np.ones(len(accepted_idx), dtype=bool),
+        }
+    )
+
+    if max_per_class is not None and not pseudo_df.empty:
+        capped_parts: list[pd.DataFrame] = []
+        for cls_id in range(num_classes):
+            cls_df = pseudo_df[pseudo_df["label"] == cls_id]
+            if not cls_df.empty:
+                cls_df = cls_df.sort_values(
+                    by=["confidence", "margin", "id"],
+                    ascending=[False, False, True],
+                ).head(max_per_class)
+                capped_parts.append(cls_df)
+        pseudo_df = (
+            pd.concat(capped_parts, ignore_index=True)
+            if capped_parts
+            else pseudo_df.iloc[:0].copy()
+        )
+
+    pseudo_df = pseudo_df.sort_values("id", ascending=True).reset_index(drop=True)
+
+    counts = (
+        np.bincount(pseudo_df["label"].to_numpy(dtype=np.int64), minlength=num_classes)
+        if not pseudo_df.empty
+        else np.zeros(num_classes, dtype=np.int64)
+    )
+    n_accepted = int(len(pseudo_df))
+    denom = max(n_accepted, 1)
+    sweep_thresholds = (0.80, 0.85, 0.90, 0.95, 0.97, 0.99)
+    confidence_sweep = {
+        f"{thr:.2f}": int((top1 >= thr).sum()) for thr in sweep_thresholds
+    }
+
+    summary = {
+        "n_candidates": int(n_samples),
+        "n_accepted": n_accepted,
+        "acceptance_rate_pct": round(100.0 * n_accepted / max(n_samples, 1), 2),
+        "n_teachers": int(n_teachers),
+        "num_classes": int(num_classes),
+        "min_confidence": float(min_confidence),
+        "min_margin": float(min_margin),
+        "require_agreement": bool(require_agreement),
+        "max_per_class": int(max_per_class) if max_per_class is not None else None,
+        "teacher_full_agreement_pct": round(100.0 * float(all_agree.mean()), 2),
+        "mean_confidence_accepted": round(float(pseudo_df["confidence"].mean()), 4) if n_accepted else None,
+        "min_confidence_accepted": round(float(pseudo_df["confidence"].min()), 4) if n_accepted else None,
+        "mean_margin_accepted": round(float(pseudo_df["margin"].mean()), 4) if n_accepted else None,
+        "confidence_sweep_counts": confidence_sweep,
+        "accepted_class_counts": {str(c): int(counts[c]) for c in range(num_classes)},
+        "accepted_class_percentages": {
+            str(c): round(100.0 * float(counts[c]) / denom, 2) if n_accepted else 0.0
+            for c in range(num_classes)
+        },
+        "missing_classes": [int(c) for c in range(num_classes) if counts[c] == 0],
+    }
+    return pseudo_df, summary
+
+
+def plot_pseudo_label_summary(
+    all_confidences: np.ndarray | Sequence[float],
+    pseudo_df: pd.DataFrame,
+    min_confidence: float,
+    num_classes: int = 10,
+    gold_class_counts: Sequence[int] | None = None,
+    title: str | None = None,
+    save_path: Path | str | None = None,
+    show: bool = True,
+) -> None:
+    """Plot teacher confidence distribution and per-class accepted pseudo-label counts.
+
+    Renders a two-panel diagnostic figure comparing the test-set top-1 confidence
+    histogram against the ``min_confidence`` threshold alongside per-class accepted
+    pseudo-label counts (optionally juxtaposed with gold training counts).
+
+    Args:
+        all_confidences: 1D sequence/array of blended top-1 teacher probabilities
+            across all candidate test images.
+        pseudo_df: Accepted pseudo-label DataFrame containing a ``'label'`` column.
+        min_confidence: Confidence threshold marked with a vertical reference line.
+        num_classes: Total number of target classes.
+        gold_class_counts: Optional length-``num_classes`` sequence of labeled
+            training counts plotted beside pseudo-label counts for balance checks.
+        title: Optional figure super-title.
+        save_path: Optional file path where the rendered PNG is saved.
+        show: If True, display via ``plt.show()``; otherwise close the figure quietly.
+
+    Returns:
+        None.
+    """
+    confs = np.asarray(all_confidences, dtype=np.float32)
+    pseudo_counts = (
+        np.bincount(pseudo_df["label"].to_numpy(dtype=np.int64), minlength=num_classes)
+        if not pseudo_df.empty
+        else np.zeros(num_classes, dtype=np.int64)
+    )
+
+    fig, (ax_hist, ax_cls) = plt.subplots(1, 2, figsize=(13.5, 4.8))
+
+    # Left panel: confidence histogram + threshold marker
+    ax_hist.hist(confs, bins=30, range=(0.0, 1.0), color=PALETTE[0], alpha=0.82, edgecolor="white")
+    ax_hist.axvline(
+        min_confidence,
+        color=PALETTE[7],
+        linestyle="--",
+        linewidth=2.0,
+        label=f"Threshold = {min_confidence:.2f}",
+    )
+    pct = 100.0 * len(pseudo_df) / max(len(confs), 1)
+    ax_hist.set(
+        title=f"Teacher Top-1 Confidence ({len(pseudo_df):,}/{len(confs):,} accepted, {pct:.1f}%)",
+        xlabel="Blended Top-1 Probability",
+        ylabel="Test Images",
+        xlim=(0.0, 1.02),
+    )
+    ax_hist.legend(frameon=True)
+
+    # Right panel: accepted pseudo-label counts per class (optional gold comparison)
+    x = np.arange(num_classes)
+    if gold_class_counts is not None and len(gold_class_counts) == num_classes:
+        gold_arr = np.asarray(gold_class_counts, dtype=np.int64)
+        width = 0.40
+        ax_cls.bar(x - width / 2, gold_arr, width=width, color=PALETTE[1], alpha=0.85, label="Gold labeled (all folds)")
+        ax_cls.bar(x + width / 2, pseudo_counts, width=width, color=PALETTE[0], alpha=0.90, label="Accepted pseudo-labels")
+        ax_cls.legend(frameon=True)
+    else:
+        ax_cls.bar(x, pseudo_counts, color=PALETTE[0], alpha=0.90)
+
+    ax_cls.set(
+        title="Per-Class Accepted Pseudo-Labels",
+        xlabel="Class",
+        ylabel="Image Count",
+    )
+    ax_cls.set_xticks(x)
+    ax_cls.set_xticklabels([str(c) for c in range(num_classes)])
+    ax_cls.grid(axis="x", visible=False)
+
+    if title:
+        fig.suptitle(title, fontsize=13, y=1.02)
+    plt.tight_layout()
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def next_version_name(
+    parent_dir: Path | str,
+    prefix: str = "pseudo_v",
+    start: int = 1,
+) -> str:
+    """Return the next unused integer-suffixed subdirectory name under ``parent_dir``.
+
+    Scans existing subdirectories matching ``^{prefix}(\\d+)$`` and increments the
+    highest integer suffix by one so repeated runs never overwrite previous exports.
+
+    Args:
+        parent_dir: Parent directory containing versioned run folders.
+        prefix: Leading folder-name prefix placed before the version integer.
+        start: Initial version number used when no matching folders exist yet.
+
+    Returns:
+        Next unused folder name string (for example ``'pseudo_v1'`` or ``'pseudo_v2'``).
+
+    Raises:
+        ValueError: If ``prefix`` is empty or ``start < 0``.
+    """
+    if not prefix:
+        raise ValueError("prefix must be a non-empty string.")
+    if start < 0:
+        raise ValueError(f"start must be >= 0; got {start}.")
+
+    root = Path(parent_dir)
+    if not root.is_dir():
+        return f"{prefix}{start}"
+
+    pattern = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+    versions = [
+        int(match.group(1))
+        for item in root.iterdir()
+        if item.is_dir() and (match := pattern.match(item.name)) is not None
+    ]
+    next_idx = max(versions) + 1 if versions else start
+    return f"{prefix}{next_idx}"
