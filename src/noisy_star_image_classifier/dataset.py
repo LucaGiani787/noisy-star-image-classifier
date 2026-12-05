@@ -473,11 +473,13 @@ def get_normalization_stats(
 class StarImageDataset(Dataset):
     """Lazy disk-backed 256x256 RGB image dataset for training, validation, and test inference.
 
-    Output tuple depends on `(labeled, return_id)`:
-      - `(True, False)`:  `(image, label)` for standard training/validation loops.
-      - `(True, True)`:   `(image, label, sample_id)` for OOF prediction tracking.
-      - `(False, True)`:  `(image, sample_id)` for unlabeled test inference.
-      - `(False, False)`: `image` only.
+    Output tuple depends on ``(labeled, return_weight, return_id)``:
+      - ``(True, False, False)``:  ``(image, label)`` for standard training/validation loops.
+      - ``(True, True, False)``:   ``(image, label, sample_weight)`` for weighted training loops.
+      - ``(True, False, True)``:   ``(image, label, sample_id)`` for OOF prediction tracking.
+      - ``(True, True, True)``:    ``(image, label, sample_weight, sample_id)``.
+      - ``(False, False, True)``:  ``(image, sample_id)`` for unlabeled test inference.
+      - ``(False, False, False)``: ``image`` only.
     """
 
     def __init__(
@@ -488,26 +490,32 @@ class StarImageDataset(Dataset):
         transform: Callable | None = None,
         labeled: bool = True,
         return_id: bool = False,
+        return_weight: bool = False,
     ) -> None:
         """Initialize the lazy disk-backed dataset from an index DataFrame.
 
         Args:
             data_dir: Root directory containing ``train/`` and ``test/`` image folders.
-            df: DataFrame with an ``'id'`` column (plus ``'label'`` when ``labeled=True``
-                and optionally ``'relative_path'``).
+            df: DataFrame with an ``'id'`` column (plus ``'label'`` when ``labeled=True``,
+                optional ``'relative_path'``, and optional ``'sample_weight'``).
             split: Subdirectory name under ``data_dir`` used when ``'relative_path'``
                 is absent.
             transform: Optional callable applied to each decoded RGB ``PIL.Image``.
             labeled: Whether to load and return integer class labels.
             return_id: Whether to include the string image ID in each returned item.
+            return_weight: Whether to include per-sample float32 loss weights
+                (defaults to ``1.0`` per sample if ``'sample_weight'`` is absent).
 
         Raises:
-            ValueError: If required columns (``'id'``, or ``'label'`` when labeled) are missing.
+            ValueError: If required columns are missing, ``return_weight=True`` is
+                requested on an unlabeled dataset, or sample weights are invalid.
         """
         if "id" not in df.columns:
             raise ValueError("Input DataFrame must contain an 'id' column.")
         if labeled and "label" not in df.columns:
             raise ValueError("Labeled dataset requires a 'label' column in `df`.")
+        if return_weight and not labeled:
+            raise ValueError("return_weight=True is only supported when labeled=True.")
 
         root = Path(data_dir)
         self.ids: list[str] = df["id"].astype(str).tolist()
@@ -519,9 +527,21 @@ class StarImageDataset(Dataset):
         self.labels: torch.Tensor | None = (
             torch.tensor(df["label"].astype(int).to_numpy(), dtype=torch.long) if labeled else None
         )
+        if return_weight:
+            if "sample_weight" in df.columns:
+                w_arr = df["sample_weight"].astype(np.float32).to_numpy()
+            else:
+                w_arr = np.ones(len(self.ids), dtype=np.float32)
+            if not np.isfinite(w_arr).all() or (w_arr < 0.0).any():
+                raise ValueError("Sample weights must be finite and non-negative.")
+            self.sample_weights: torch.Tensor | None = torch.tensor(w_arr, dtype=torch.float32)
+        else:
+            self.sample_weights = None
+
         self.transform = transform
         self.labeled = labeled
         self.return_id = return_id
+        self.return_weight = return_weight
 
     def __len__(self) -> int:
         """Return the number of images indexed by this dataset.
@@ -538,8 +558,9 @@ class StarImageDataset(Dataset):
             idx: Zero-based sample index.
 
         Returns:
-            Depending on ``(labeled, return_id)``: ``(image, label)``,
-            ``(image, label, id)``, ``(image, id)``, or ``image``.
+            Depending on ``(labeled, return_weight, return_id)``:
+            ``(image, label)``, ``(image, label, weight)``, ``(image, label, id)``,
+            ``(image, label, weight, id)``, ``(image, id)``, or ``image``.
         """
         with Image.open(self.paths[idx]) as im:
             rgb = im.convert("RGB")
@@ -553,6 +574,12 @@ class StarImageDataset(Dataset):
         if self.labeled:
             assert self.labels is not None
             label = self.labels[idx]
+            if self.return_weight:
+                assert self.sample_weights is not None
+                weight = self.sample_weights[idx]
+                if self.return_id:
+                    return image, label, weight, self.ids[idx]
+                return image, label, weight
             if self.return_id:
                 return image, label, self.ids[idx]
             return image, label
@@ -830,6 +857,8 @@ def create_fold_dataloaders(
     pseudo_labels_path: Path | str | None = None,
     pseudo_min_confidence: float | None = None,
     pseudo_max_per_class: int | None = None,
+    pseudo_weight: float = 0.5,
+    pseudo_confidence_weighting: bool = False,
     normalization: str = "imagenet",
     num_classes: int = 10,
     num_workers: int = 0,
@@ -843,7 +872,8 @@ def create_fold_dataloaders(
 
     Supports independent train-split filtering (``exclude_issues``), leak-free
     validation-split filtering (``exclude_val_issues``), and optional train-only
-    pseudo-labeled test sample merging (``pseudo_labels_path``). Dataset RGB
+    pseudo-labeled test sample merging with per-sample loss weighting
+    (``pseudo_weight`` and ``pseudo_confidence_weighting``). Dataset RGB
     normalization statistics remain strictly fit on labeled gold training images.
     Extra keyword arguments (``augmentation_kwargs``) are forwarded directly to
     ``get_train_transforms()``.
@@ -863,6 +893,10 @@ def create_fold_dataloaders(
             strictly into ``train_df``.
         pseudo_min_confidence: Optional runtime confidence cutoff for pseudo-labels.
         pseudo_max_per_class: Optional per-class cap applied to pseudo-labels.
+        pseudo_weight: Positive loss weight assigned to pseudo-labeled training
+            samples relative to ``1.0`` for gold labeled samples.
+        pseudo_confidence_weighting: If True, multiply each pseudo-label sample
+            weight by its teacher confidence score.
         normalization: Normalization mode (``'imagenet'`` or ``'dataset'``).
         num_classes: Total number of target classes.
         num_workers: Number of DataLoader background worker processes.
@@ -874,9 +908,15 @@ def create_fold_dataloaders(
 
     Returns:
         Tuple ``(train_loader, val_loader, split_info)`` where ``split_info``
-        records gold/pseudo sample counts, active exclusion lists, normalization
-        statistics, per-class counts, and balanced class weights.
+        records gold/pseudo sample counts, weighting settings, active exclusion
+        lists, normalization statistics, per-class counts, and balanced class weights.
+
+    Raises:
+        ValueError: If ``pseudo_weight <= 0.0`` or is non-finite.
     """
+    if not np.isfinite(pseudo_weight) or pseudo_weight <= 0.0:
+        raise ValueError(f"pseudo_weight must be finite and > 0.0; got {pseudo_weight}.")
+
     train_df, val_df = load_fold_split(
         metadata_dir,
         fold=fold,
@@ -893,6 +933,18 @@ def create_fold_dataloaders(
     else:
         gold_train_df = train_df
         pseudo_train_df = train_df.iloc[:0]
+
+    use_sample_weights = len(pseudo_train_df) > 0
+    if use_sample_weights:
+        is_pseudo_mask = train_df["is_pseudo"].to_numpy(dtype=bool)
+        sample_weights = np.ones(len(train_df), dtype=np.float32)
+        if pseudo_confidence_weighting and "confidence" in train_df.columns:
+            confs = train_df["confidence"].to_numpy(dtype=np.float32)
+            sample_weights[is_pseudo_mask] = np.float32(pseudo_weight) * confs[is_pseudo_mask]
+        else:
+            sample_weights[is_pseudo_mask] = np.float32(pseudo_weight)
+        train_df = train_df.copy()
+        train_df["sample_weight"] = sample_weights
 
     # Fit fold RGB stats strictly on labeled gold training images (never test pseudo-labels)
     mean, std = get_normalization_stats(
@@ -918,6 +970,7 @@ def create_fold_dataloaders(
         transform=train_tf,
         labeled=True,
         return_id=False,
+        return_weight=use_sample_weights,
     )
     val_ds = StarImageDataset(
         data_dir,
@@ -968,6 +1021,8 @@ def create_fold_dataloaders(
         "pseudo_labels_path": str(pseudo_labels_path) if pseudo_labels_path is not None else None,
         "pseudo_min_confidence": pseudo_min_confidence,
         "pseudo_max_per_class": pseudo_max_per_class,
+        "pseudo_weight": float(pseudo_weight) if use_sample_weights else None,
+        "pseudo_confidence_weighting": bool(pseudo_confidence_weighting) if use_sample_weights else False,
         "normalization": normalization,
         "mean": mean,
         "std": std,

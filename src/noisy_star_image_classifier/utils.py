@@ -1567,7 +1567,8 @@ def compute_classification_metrics(
 def _unpack_labeled_batch(batch: tuple) -> tuple[torch.Tensor, torch.Tensor]:
     """Extract ``(images, labels)`` from a labeled DataLoader batch tuple.
 
-    Supports both standard ``(x, y)`` batches and OOF ``(x, y, ids)`` batches.
+    Supports standard ``(x, y)``, weighted ``(x, y, w)``, OOF ``(x, y, ids)``,
+    and ``(x, y, w, ids)`` batches.
 
     Args:
         batch: Tuple yielded by a labeled PyTorch ``DataLoader``.
@@ -1581,6 +1582,85 @@ def _unpack_labeled_batch(batch: tuple) -> tuple[torch.Tensor, torch.Tensor]:
     if len(batch) < 2:
         raise ValueError(f"Expected labeled batch of length >= 2; got {len(batch)}.")
     return batch[0], batch[1]
+
+
+def _unpack_training_batch(
+    batch: tuple,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Extract ``(images, labels, sample_weights)`` from a training DataLoader batch.
+
+    Detects optional per-sample float weights in ``batch[2]`` while ignoring
+    non-tensor metadata such as string sample IDs.
+
+    Args:
+        batch: Tuple yielded by a training PyTorch ``DataLoader``.
+
+    Returns:
+        Tuple ``(images, labels, sample_weights_or_none)``.
+
+    Raises:
+        ValueError: If ``batch`` contains fewer than two elements.
+    """
+    if len(batch) < 2:
+        raise ValueError(f"Expected training batch of length >= 2; got {len(batch)}.")
+    weights = batch[2] if (len(batch) >= 3 and isinstance(batch[2], torch.Tensor)) else None
+    return batch[0], batch[1], weights
+
+
+def _compute_weighted_loss(
+    criterion: nn.Module,
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    sample_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute scalar batch loss with optional per-sample weights.
+
+    Falls back directly to ``criterion(logits, targets)`` when ``sample_weights``
+    is ``None``. For ``nn.CrossEntropyLoss`` with sample weights, computes exact
+    per-sample cross-entropy (preserving class ``weight``, ``ignore_index``, and
+    ``label_smoothing``) normalized by total effective weight.
+
+    Args:
+        criterion: Loss module (typically ``nn.CrossEntropyLoss``).
+        logits: Predicted raw class logits of shape ``(B, C)``.
+        targets: Ground-truth or pseudo-label class indices of shape ``(B,)``.
+        sample_weights: Optional non-negative per-sample weight tensor of shape ``(B,)``.
+
+    Returns:
+        Scalar loss tensor ready for backpropagation.
+
+    Raises:
+        ValueError: If ``sample_weights`` is provided for an unsupported criterion
+            that does not emit per-sample losses.
+    """
+    if sample_weights is None:
+        return criterion(logits, targets)
+
+    if isinstance(criterion, nn.CrossEntropyLoss):
+        per_sample = F.cross_entropy(
+            logits,
+            targets,
+            weight=criterion.weight,
+            ignore_index=criterion.ignore_index,
+            reduction="none",
+            label_smoothing=criterion.label_smoothing,
+        )
+        w = sample_weights.to(device=logits.device, dtype=per_sample.dtype)
+        if criterion.weight is not None:
+            class_w = criterion.weight.to(device=logits.device, dtype=per_sample.dtype)[targets]
+            denom = (class_w * w).sum().clamp_min(1e-8)
+        else:
+            denom = w.sum().clamp_min(1e-8)
+        return (per_sample * w).sum() / denom
+
+    raw_loss = criterion(logits, targets)
+    if raw_loss.ndim == 1 and raw_loss.shape[0] == targets.shape[0]:
+        w = sample_weights.to(device=logits.device, dtype=raw_loss.dtype)
+        return (raw_loss * w).sum() / w.sum().clamp_min(1e-8)
+    raise ValueError(
+        f"Sample weights require nn.CrossEntropyLoss or a criterion returning per-sample (B,) losses; "
+        f"got {type(criterion).__name__} returning shape {tuple(raw_loss.shape)}."
+    )
 
 
 def plot_history(
@@ -1689,13 +1769,15 @@ def train_one_epoch(
     for batch_idx, batch in enumerate(loader):
         if max_batches is not None and batch_idx >= max_batches:
             break
-        x, y = _unpack_labeled_batch(batch)
+        x, y, sample_weights = _unpack_training_batch(batch)
         x = x.to(device, non_blocking=non_blocking)
         y = y.to(device, non_blocking=non_blocking)
+        if sample_weights is not None:
+            sample_weights = sample_weights.to(device, non_blocking=non_blocking)
 
         with torch.autocast(device_type=device.type, enabled=use_amp):
             logits = model(x)
-            loss = criterion(logits, y)
+            loss = _compute_weighted_loss(criterion, logits, y, sample_weights)
 
         optimizer.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
