@@ -18,8 +18,40 @@ The mission is to classify the stars, identify corrupted observations, and uncov
 
 ## Task Overview
 
-- **Input**: `256 × 256` RGB images captured by SPAGHETTI-1.
-- **Objective**: Multi-class image classification into **10 classes** (`0`–`9`).
+- **Input**: `256 × 256` RGB PNG images captured by SPAGHETTI-1.
+- **Objective**: Multi-class image classification into **10 galaxy classes** (`0`–`9`).
+
+### The SPAGHETTI-1 Archive
+
+Welcome to Mission Control, cadet! SPAGHETTI-1 has been staring at the sky for weeks, and the scientists have sorted its best shots into 10 classes of galaxies. Mission Control, being Italian, named them after pasta shapes:
+
+| Label | Class Name | Description |
+| :---: | :--- | :--- |
+| `0` | **Spaghetti alla rinfusa** | A tangled mess; nobody knows what happened here. |
+| `1` | **Gemelli** | Two of them, getting a bit too close. |
+| `2` | **Gnocchi** | Round, smooth, reassuringly boring. |
+| `3` | **Ravioli** | Round-ish, smooth-ish, somewhere in between. |
+| `4` | **Penne** | Smooth and cigar-shaped. |
+| `5` | **Fusilli con la sbarra** | A spiral with a bar across the middle. |
+| `6` | **Fusilli stretti** | A tightly wound spiral. |
+| `7` | **Riccioli** | A loose, relaxed spiral. |
+| `8` | **Linguine** | Thin and flat, seen from the side. |
+| `9` | **Lasagna** | Flat, seen from the side, with a bump in the middle. |
+
+One clean example of each class:
+
+![One clean example of each galaxy class](assets/class_examples.png)
+
+### Dataset Files
+
+All images are RGB PNG files of `256 × 256` pixels.
+
+| File | Description |
+| :--- | :--- |
+| `train/` | `4,328` training images, `train_00000.png` to `train_04327.png` |
+| `test/` | `14,736` test images, `test_00000.png` to `test_14735.png` (no labels provided) |
+| `train.csv` | The class of each training image: columns `id` (file name without extension) and `label` (`0` to `9`) |
+| `sample_submission.csv` | A valid submission, with every test `id` |
 
 ## Evaluation
 
