@@ -120,6 +120,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Initial learnable GeM pooling exponent (>= 1.0) when --pooling gem is enabled.",
     )
     parser.add_argument(
+        "--hypercolumn",
+        action="store_true",
+        help="Enable multi-stage hypercolumn feature fusion across semantic backbone scales.",
+    )
+    parser.add_argument(
+        "--hypercolumn-stages",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Optional explicit stage indices fused when --hypercolumn is enabled (default: last 3 scales).",
+    )
+    parser.add_argument(
         "--fine-tuned-stages",
         type=int,
         default=None,
@@ -354,6 +366,8 @@ def _build_mode_model(
                 freeze_batch_norm=False,
                 pooling=args.pooling,
                 gem_p=args.gem_p,
+                use_hypercolumn=args.hypercolumn,
+                hypercolumn_stages=args.hypercolumn_stages,
             )
         if mode == "transfer_learning":
             return StarClassifier(
@@ -365,6 +379,8 @@ def _build_mode_model(
                 freeze_batch_norm=False,
                 pooling=args.pooling,
                 gem_p=args.gem_p,
+                use_hypercolumn=args.hypercolumn,
+                hypercolumn_stages=args.hypercolumn_stages,
             )
         return StarClassifier(
             backbone_name=args.backbone,
@@ -375,6 +391,8 @@ def _build_mode_model(
             freeze_batch_norm=freeze_bn,
             pooling=args.pooling,
             gem_p=args.gem_p,
+            use_hypercolumn=args.hypercolumn,
+            hypercolumn_stages=args.hypercolumn_stages,
         )
 
     return build_star_model(
@@ -387,6 +405,8 @@ def _build_mode_model(
         init_state_dict=init_state_dict,
         pooling=args.pooling,
         gem_p=args.gem_p,
+        use_hypercolumn=args.hypercolumn,
+        hypercolumn_stages=args.hypercolumn_stages,
     )
 
 
@@ -558,6 +578,10 @@ def train_fold(
             "dropout": args.dropout,
             "pooling": args.pooling,
             "gem_p": float(args.gem_p) if args.pooling == "gem" else None,
+            "use_hypercolumn": bool(model.use_hypercolumn),
+            "hypercolumn_stages": (
+                list(model.hypercolumn_stages) if model.hypercolumn_stages is not None else None
+            ),
             "fine_tuned_stages": args.fine_tuned_stages,
             "freeze_batch_norm": (not args.no_freeze_bn) if is_ft else False,
             "image_size": args.image_size,
@@ -655,6 +679,12 @@ def train_fold(
         "dropout": args.dropout,
         "pooling": args.pooling,
         "gem_p": float(args.gem_p) if args.pooling == "gem" else None,
+        "use_hypercolumn": bool(best_model.use_hypercolumn),
+        "hypercolumn_stages": (
+            list(best_model.hypercolumn_stages)
+            if best_model.hypercolumn_stages is not None
+            else None
+        ),
         "fine_tuned_stages": args.fine_tuned_stages,
         "freeze_batch_norm": (not args.no_freeze_bn) if best_mode == "fine_tuning" else False,
         "image_size": args.image_size,

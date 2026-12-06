@@ -325,6 +325,9 @@ def inspect_checkpoint_specs(
         pooling = str(cfg.get("pooling") or "gap")
         gem_p_raw = cfg.get("gem_p")
         gem_p = float(gem_p_raw) if gem_p_raw is not None else None
+        use_hypercolumn = bool(cfg.get("use_hypercolumn", False))
+        hc_stages_raw = cfg.get("hypercolumn_stages")
+        hypercolumn_stages = [int(s) for s in hc_stages_raw] if hc_stages_raw is not None else None
         specs.append(
             {
                 "path": path,
@@ -336,6 +339,8 @@ def inspect_checkpoint_specs(
                 "dropout": float(cfg.get("dropout", 0.1)),
                 "pooling": pooling,
                 "gem_p": gem_p,
+                "use_hypercolumn": use_hypercolumn,
+                "hypercolumn_stages": hypercolumn_stages,
                 "image_size": int(cfg.get("image_size", 256)),
                 "normalization": str(cfg.get("normalization", "imagenet")),
                 "gamma": gamma,
