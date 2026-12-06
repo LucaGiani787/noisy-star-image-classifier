@@ -38,6 +38,7 @@ from noisy_star_image_classifier.dataset import (
 )
 from noisy_star_image_classifier.model import (
     SUPPORTED_BACKBONES,
+    VALID_POOLINGS,
     StarClassifier,
     build_star_model,
     count_total_params,
@@ -105,6 +106,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--num-classes", type=int, default=10)
     parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument(
+        "--pooling",
+        type=str,
+        choices=VALID_POOLINGS,
+        default="gap",
+        help="Spatial pooling layer before the classifier head: 'gap' (default) or learnable 'gem'.",
+    )
+    parser.add_argument(
+        "--gem-p",
+        type=float,
+        default=3.0,
+        help="Initial learnable GeM pooling exponent (>= 1.0) when --pooling gem is enabled.",
+    )
     parser.add_argument(
         "--fine-tuned-stages",
         type=int,
@@ -338,6 +352,8 @@ def _build_mode_model(
                 trainable_stages=None,
                 dropout_rate=args.dropout,
                 freeze_batch_norm=False,
+                pooling=args.pooling,
+                gem_p=args.gem_p,
             )
         if mode == "transfer_learning":
             return StarClassifier(
@@ -347,6 +363,8 @@ def _build_mode_model(
                 trainable_stages=0,
                 dropout_rate=args.dropout,
                 freeze_batch_norm=False,
+                pooling=args.pooling,
+                gem_p=args.gem_p,
             )
         return StarClassifier(
             backbone_name=args.backbone,
@@ -355,6 +373,8 @@ def _build_mode_model(
             trainable_stages=args.fine_tuned_stages,
             dropout_rate=args.dropout,
             freeze_batch_norm=freeze_bn,
+            pooling=args.pooling,
+            gem_p=args.gem_p,
         )
 
     return build_star_model(
@@ -365,6 +385,8 @@ def _build_mode_model(
         fine_tuned_stages=args.fine_tuned_stages,
         freeze_batch_norm=freeze_bn,
         init_state_dict=init_state_dict,
+        pooling=args.pooling,
+        gem_p=args.gem_p,
     )
 
 
@@ -534,6 +556,8 @@ def train_fold(
             "fold": fold,
             "num_classes": args.num_classes,
             "dropout": args.dropout,
+            "pooling": args.pooling,
+            "gem_p": float(args.gem_p) if args.pooling == "gem" else None,
             "fine_tuned_stages": args.fine_tuned_stages,
             "freeze_batch_norm": (not args.no_freeze_bn) if is_ft else False,
             "image_size": args.image_size,
@@ -629,6 +653,8 @@ def train_fold(
         "fold": fold,
         "num_classes": args.num_classes,
         "dropout": args.dropout,
+        "pooling": args.pooling,
+        "gem_p": float(args.gem_p) if args.pooling == "gem" else None,
         "fine_tuned_stages": args.fine_tuned_stages,
         "freeze_batch_norm": (not args.no_freeze_bn) if best_mode == "fine_tuning" else False,
         "image_size": args.image_size,
