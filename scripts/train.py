@@ -38,6 +38,7 @@ from noisy_star_image_classifier.dataset import (
 )
 from noisy_star_image_classifier.model import (
     SUPPORTED_BACKBONES,
+    VALID_POOLINGS,
     StarClassifier,
     build_star_model,
     count_total_params,
@@ -106,6 +107,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-classes", type=int, default=10)
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument(
+        "--pooling",
+        type=str,
+        choices=VALID_POOLINGS,
+        default="gap",
+        help="Spatial pooling layer before the classifier head: 'gap' (default) or learnable 'gem'.",
+    )
+    parser.add_argument(
+        "--gem-p",
+        type=float,
+        default=3.0,
+        help="Initial learnable GeM pooling exponent (>= 1.0) when --pooling gem is enabled.",
+    )
+    parser.add_argument(
+        "--hypercolumn",
+        action="store_true",
+        help="Enable multi-stage hypercolumn feature fusion across semantic backbone scales.",
+    )
+    parser.add_argument(
+        "--hypercolumn-stages",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Optional explicit stage indices fused when --hypercolumn is enabled (default: last 3 scales).",
+    )
+    parser.add_argument(
         "--fine-tuned-stages",
         type=int,
         default=None,
@@ -170,6 +196,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=sorted(VALID_NORMALIZATIONS),
         default="imagenet",
+    )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=None,
+        help=(
+            "Optional luminance-preserving gamma stretch exponent (> 0, off by default; "
+            "avoid aggressive values — keep mild e.g. 0.75-0.90 or 1.10-1.25)."
+        ),
     )
     parser.add_argument(
         "--exclude-issues",
@@ -329,6 +364,10 @@ def _build_mode_model(
                 trainable_stages=None,
                 dropout_rate=args.dropout,
                 freeze_batch_norm=False,
+                pooling=args.pooling,
+                gem_p=args.gem_p,
+                use_hypercolumn=args.hypercolumn,
+                hypercolumn_stages=args.hypercolumn_stages,
             )
         if mode == "transfer_learning":
             return StarClassifier(
@@ -338,6 +377,10 @@ def _build_mode_model(
                 trainable_stages=0,
                 dropout_rate=args.dropout,
                 freeze_batch_norm=False,
+                pooling=args.pooling,
+                gem_p=args.gem_p,
+                use_hypercolumn=args.hypercolumn,
+                hypercolumn_stages=args.hypercolumn_stages,
             )
         return StarClassifier(
             backbone_name=args.backbone,
@@ -346,6 +389,10 @@ def _build_mode_model(
             trainable_stages=args.fine_tuned_stages,
             dropout_rate=args.dropout,
             freeze_batch_norm=freeze_bn,
+            pooling=args.pooling,
+            gem_p=args.gem_p,
+            use_hypercolumn=args.hypercolumn,
+            hypercolumn_stages=args.hypercolumn_stages,
         )
 
     return build_star_model(
@@ -356,6 +403,10 @@ def _build_mode_model(
         fine_tuned_stages=args.fine_tuned_stages,
         freeze_batch_norm=freeze_bn,
         init_state_dict=init_state_dict,
+        pooling=args.pooling,
+        gem_p=args.gem_p,
+        use_hypercolumn=args.hypercolumn,
+        hypercolumn_stages=args.hypercolumn_stages,
     )
 
 
@@ -448,6 +499,7 @@ def train_fold(
         pseudo_weight=args.pseudo_weight,
         pseudo_confidence_weighting=args.pseudo_confidence_weighting,
         normalization=args.normalization,
+        gamma=args.gamma,
         num_classes=args.num_classes,
         num_workers=args.num_workers,
         val_return_id=True,
@@ -524,10 +576,17 @@ def train_fold(
             "fold": fold,
             "num_classes": args.num_classes,
             "dropout": args.dropout,
+            "pooling": args.pooling,
+            "gem_p": float(args.gem_p) if args.pooling == "gem" else None,
+            "use_hypercolumn": bool(model.use_hypercolumn),
+            "hypercolumn_stages": (
+                list(model.hypercolumn_stages) if model.hypercolumn_stages is not None else None
+            ),
             "fine_tuned_stages": args.fine_tuned_stages,
             "freeze_batch_norm": (not args.no_freeze_bn) if is_ft else False,
             "image_size": args.image_size,
             "normalization": args.normalization,
+            "gamma": split_info["gamma"],
             "mean": list(split_info["mean"]),
             "std": list(split_info["std"]),
             "exclude_issues": split_info["exclude_issues"],
@@ -618,10 +677,19 @@ def train_fold(
         "fold": fold,
         "num_classes": args.num_classes,
         "dropout": args.dropout,
+        "pooling": args.pooling,
+        "gem_p": float(args.gem_p) if args.pooling == "gem" else None,
+        "use_hypercolumn": bool(best_model.use_hypercolumn),
+        "hypercolumn_stages": (
+            list(best_model.hypercolumn_stages)
+            if best_model.hypercolumn_stages is not None
+            else None
+        ),
         "fine_tuned_stages": args.fine_tuned_stages,
         "freeze_batch_norm": (not args.no_freeze_bn) if best_mode == "fine_tuning" else False,
         "image_size": args.image_size,
         "normalization": args.normalization,
+        "gamma": split_info["gamma"],
         "mean": list(split_info["mean"]),
         "std": list(split_info["std"]),
         "exclude_issues": split_info["exclude_issues"],

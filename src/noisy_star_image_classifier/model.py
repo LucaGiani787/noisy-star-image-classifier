@@ -12,11 +12,13 @@ strictly prohibited.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Callable
 
 import torch
+import torch.nn.functional as F
 import torchvision.models as tv_models
 from torch import nn
 
@@ -27,6 +29,8 @@ class _BackboneSpec:
     weights: object
     num_stages: int
     has_batch_norm: bool
+    stage_channels: tuple[int, ...]
+    default_hypercolumn_stages: tuple[int, ...]
 
 
 _BACKBONE_SPECS: dict[str, _BackboneSpec] = {
@@ -35,23 +39,128 @@ _BACKBONE_SPECS: dict[str, _BackboneSpec] = {
         weights=tv_models.DenseNet161_Weights.IMAGENET1K_V1,
         num_stages=12,
         has_batch_norm=True,
+        stage_channels=(96, 96, 96, 96, 384, 192, 768, 384, 2112, 1056, 2208, 2208),
+        default_hypercolumn_stages=(6, 8, 11),
     ),
     "efficientnet_v2_m": _BackboneSpec(
         builder=tv_models.efficientnet_v2_m,
         weights=tv_models.EfficientNet_V2_M_Weights.IMAGENET1K_V1,
         num_stages=9,
         has_batch_norm=True,
+        stage_channels=(24, 24, 48, 80, 160, 176, 304, 512, 1280),
+        default_hypercolumn_stages=(3, 5, 8),
     ),
     "convnext_base": _BackboneSpec(
         builder=tv_models.convnext_base,
         weights=tv_models.ConvNeXt_Base_Weights.IMAGENET1K_V1,
         num_stages=8,
         has_batch_norm=False,
+        stage_channels=(128, 128, 256, 256, 512, 512, 1024, 1024),
+        default_hypercolumn_stages=(3, 5, 7),
     ),
 }
 
 SUPPORTED_BACKBONES: tuple[str, ...] = tuple(_BACKBONE_SPECS)
 VALID_TRAINING_MODES: tuple[str, ...] = ("from_scratch", "transfer_learning", "fine_tuning")
+VALID_POOLINGS: tuple[str, ...] = ("gap", "gem")
+
+
+class GeM2d(nn.Module):
+    """Generalized Mean (GeM) spatial pooling layer with optional learnable exponent ``p``.
+
+    Computes ``(mean(clamp(x, min=eps) ** p)) ** (1 / p)`` in ``float32`` (AMP-safe)
+    over the spatial dimensions ``(H, W)``, preserving a ``(B, C, 1, 1)`` output shape.
+    Setting ``p = 1.0`` recovers standard Global Average Pooling on non-negative feature
+    maps, while larger ``p`` values concentrate pooling on high-activation object regions
+    rather than dark sky background.
+    """
+
+    def __init__(
+        self,
+        p: float = 3.0,
+        eps: float = 1e-6,
+        learnable: bool = True,
+    ) -> None:
+        """Initialize the Generalized Mean pooling layer.
+
+        Args:
+            p: Initial pooling exponent (finite float ``>= 1.0``; default ``3.0``).
+            eps: Small positive floor preventing zero-base gradient instability.
+            learnable: If True, register ``p`` as a trainable ``nn.Parameter``;
+                otherwise store ``p`` as a fixed buffer.
+
+        Raises:
+            ValueError: If ``p`` is non-finite or ``< 1.0``, or if ``eps <= 0.0``.
+        """
+        super().__init__()
+        if not math.isfinite(p) or p < 1.0:
+            raise ValueError(f"GeM exponent p must be finite and >= 1.0; got {p!r}.")
+        if not math.isfinite(eps) or eps <= 0.0:
+            raise ValueError(f"GeM eps must be finite and > 0.0; got {eps!r}.")
+        self.eps = float(eps)
+        self.learnable = bool(learnable)
+        init_tensor = torch.ones(1, dtype=torch.float32) * float(p)
+        if self.learnable:
+            self.p: nn.Parameter | torch.Tensor = nn.Parameter(init_tensor)
+        else:
+            self.register_buffer("p", init_tensor)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply AMP-safe Generalized Mean pooling over spatial height and width.
+
+        Args:
+            x: 4D feature map tensor of shape ``(B, C, H, W)``.
+
+        Returns:
+            Pooled 4D tensor of shape ``(B, C, 1, 1)`` with the same dtype as ``x``.
+        """
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            p_clamped = self.p.float().clamp(min=1.0)
+            pooled = (
+                x.float()
+                .clamp(min=self.eps)
+                .pow(p_clamped)
+                .mean(dim=(-2, -1), keepdim=True)
+                .pow(1.0 / p_clamped)
+            )
+        return pooled.to(dtype=x.dtype)
+
+
+def _resolve_hypercolumn_stages(
+    backbone_name: str,
+    hypercolumn_stages: Sequence[int] | None,
+) -> tuple[int, ...]:
+    """Validate and resolve backbone stage indices used for hypercolumn fusion.
+
+    Args:
+        backbone_name: Registered backbone identifier from ``SUPPORTED_BACKBONES``.
+        hypercolumn_stages: Optional sequence of distinct stage indices in
+            ``[0, num_stages)``; defaults to the backbone's 3-scale semantic tuple.
+
+    Returns:
+        Sorted tuple of at least two unique integer stage indices.
+
+    Raises:
+        ValueError: If fewer than two stages are supplied, duplicates exist, or
+            any stage index is out of range for ``backbone_name``.
+    """
+    spec = _BACKBONE_SPECS[backbone_name]
+    if hypercolumn_stages is None:
+        return spec.default_hypercolumn_stages
+    stages = [int(s) for s in hypercolumn_stages]
+    if len(stages) < 2:
+        raise ValueError(
+            f"hypercolumn_stages must specify at least 2 stages; got {stages}."
+        )
+    if len(set(stages)) != len(stages):
+        raise ValueError(f"hypercolumn_stages must not contain duplicates; got {stages}.")
+    invalid = [s for s in stages if s < 0 or s >= spec.num_stages]
+    if invalid:
+        raise ValueError(
+            f"Invalid hypercolumn stage(s) {invalid} for {backbone_name!r} "
+            f"(valid range: 0..{spec.num_stages - 1})."
+        )
+    return tuple(sorted(stages))
 
 
 def _replace_classifier_head(
@@ -126,6 +235,12 @@ class StarClassifier(nn.Module):
         dropout_rate: Dropout probability applied ahead of the final linear layer.
         freeze_batch_norm: If True, keep all ``nn.BatchNorm2d`` layers in ``.eval()`` mode
             even when ``model.train(True)`` is called (recommended during fine-tuning).
+        pooling: Spatial pooling mode from ``VALID_POOLINGS`` (``'gap'`` default or ``'gem'``).
+        gem_p: Initial GeM exponent ``p >= 1.0`` used when ``pooling='gem'``.
+        use_hypercolumn: If True, pool and ``LayerNorm`` multiple semantic stages
+            and concatenate them ahead of the classifier head.
+        hypercolumn_stages: Optional stage indices fused when ``use_hypercolumn=True``
+            (defaults to the backbone's 3-scale semantic stages).
     """
 
     def __init__(
@@ -136,6 +251,10 @@ class StarClassifier(nn.Module):
         trainable_stages: int | None = None,
         dropout_rate: float = 0.1,
         freeze_batch_norm: bool = False,
+        pooling: str = "gap",
+        gem_p: float = 3.0,
+        use_hypercolumn: bool = False,
+        hypercolumn_stages: Sequence[int] | None = None,
     ) -> None:
         """Initialize the backbone, replace the classification head, and freeze requested stages.
 
@@ -148,9 +267,15 @@ class StarClassifier(nn.Module):
             dropout_rate: Dropout probability in ``[0.0, 1.0)`` before the output linear layer.
             freeze_batch_norm: Whether to force all ``nn.BatchNorm2d`` layers to remain in
                 evaluation mode during training.
+            pooling: Spatial pooling mode (``'gap'`` or ``'gem'``).
+            gem_p: Initial learnable exponent for ``GeM2d`` when ``pooling='gem'``.
+            use_hypercolumn: Whether to enable multi-stage hypercolumn feature fusion.
+            hypercolumn_stages: Optional sequence of stage indices to fuse when
+                ``use_hypercolumn=True``; ignored when ``use_hypercolumn=False``.
 
         Raises:
-            ValueError: If ``backbone_name`` is unknown or ``dropout_rate`` is outside ``[0.0, 1.0)``.
+            ValueError: If ``backbone_name``, ``dropout_rate``, ``pooling``, ``gem_p``,
+                or ``hypercolumn_stages`` is invalid.
         """
         super().__init__()
         if backbone_name not in _BACKBONE_SPECS:
@@ -159,6 +284,10 @@ class StarClassifier(nn.Module):
             )
         if not 0.0 <= dropout_rate < 1.0:
             raise ValueError(f"dropout_rate must be in [0.0, 1.0); got {dropout_rate}.")
+        if pooling not in VALID_POOLINGS:
+            raise ValueError(
+                f"Unknown pooling {pooling!r}. Valid choices: {list(VALID_POOLINGS)}."
+            )
 
         spec = _BACKBONE_SPECS[backbone_name]
         weights = spec.weights if pretrained else None
@@ -168,11 +297,41 @@ class StarClassifier(nn.Module):
         self.pretrained = pretrained
         self.dropout_rate = dropout_rate
         self.freeze_batch_norm = freeze_batch_norm
+        self.pooling = pooling
+        self.gem_p = float(gem_p)
+        self.use_hypercolumn = bool(use_hypercolumn)
+        self.hypercolumn_stages: tuple[int, ...] | None = (
+            _resolve_hypercolumn_stages(backbone_name, hypercolumn_stages)
+            if self.use_hypercolumn
+            else None
+        )
         self.trainable_stages: int | None = trainable_stages
         self.frozen: list[nn.Module] = []
 
         self.backbone = spec.builder(weights=weights, progress=False)
-        _replace_classifier_head(backbone_name, self.backbone, num_classes, dropout_rate)
+        if self.use_hypercolumn:
+            assert self.hypercolumn_stages is not None
+            fused_channels = [spec.stage_channels[idx] for idx in self.hypercolumn_stages]
+            self.pool: GeM2d | None = None
+            self.hypercolumn_pools: nn.ModuleList | None = nn.ModuleList(
+                [
+                    GeM2d(p=self.gem_p) if pooling == "gem" else nn.AdaptiveAvgPool2d(1)
+                    for _ in fused_channels
+                ]
+            )
+            self.hypercolumn_norms: nn.ModuleList | None = nn.ModuleList(
+                [nn.LayerNorm(ch) for ch in fused_channels]
+            )
+            self.backbone.classifier = nn.Sequential(
+                nn.Dropout(p=dropout_rate),
+                nn.Linear(sum(fused_channels), num_classes),
+            )
+        else:
+            _replace_classifier_head(backbone_name, self.backbone, num_classes, dropout_rate)
+            self.pool = GeM2d(p=self.gem_p) if pooling == "gem" else None
+            self.hypercolumn_pools = None
+            self.hypercolumn_norms = None
+
         self.set_trainable_stages(trainable_stages, freeze_batch_norm=freeze_batch_norm)
 
     @property
@@ -212,7 +371,7 @@ class StarClassifier(nn.Module):
             )
 
         # Reset every parameter to trainable before applying the requested stage freeze
-        self.backbone.requires_grad_(True)
+        self.requires_grad_(True)
         stages = list(self.backbone.features.children())
 
         if trainable_stages is None or trainable_stages >= len(stages):
@@ -281,6 +440,12 @@ class StarClassifier(nn.Module):
 
         backbone_params = [p for p in self.backbone.features.parameters() if p.requires_grad]
         head_params = [p for p in self.backbone.classifier.parameters() if p.requires_grad]
+        if self.pool is not None:
+            head_params.extend(p for p in self.pool.parameters() if p.requires_grad)
+        if self.hypercolumn_pools is not None:
+            head_params.extend(p for p in self.hypercolumn_pools.parameters() if p.requires_grad)
+        if self.hypercolumn_norms is not None:
+            head_params.extend(p for p in self.hypercolumn_norms.parameters() if p.requires_grad)
 
         groups: list[dict] = []
         if backbone_params:
@@ -298,7 +463,45 @@ class StarClassifier(nn.Module):
         Returns:
             Logit tensor of shape ``(B, num_classes)``.
         """
-        return self.backbone(x)
+        if self.use_hypercolumn:
+            assert (
+                self.hypercolumn_stages is not None
+                and self.hypercolumn_pools is not None
+                and self.hypercolumn_norms is not None
+            )
+            stage_to_slot = {stage_idx: slot for slot, stage_idx in enumerate(self.hypercolumn_stages)}
+            max_stage = self.hypercolumn_stages[-1]
+            last_stage_idx = self.num_stages - 1
+            pooled_vectors: list[torch.Tensor] = []
+
+            cur = x
+            for idx, module in enumerate(self.backbone.features.children()):
+                cur = module(cur)
+                if idx in stage_to_slot:
+                    slot = stage_to_slot[idx]
+                    feat = (
+                        F.relu(cur, inplace=False)
+                        if self.backbone_name == "densenet161" and idx == last_stage_idx
+                        else cur
+                    )
+                    vec = torch.flatten(self.hypercolumn_pools[slot](feat), 1)
+                    pooled_vectors.append(self.hypercolumn_norms[slot](vec))
+                if idx >= max_stage:
+                    break
+
+            fused = torch.cat(pooled_vectors, dim=1)
+            return self.backbone.classifier(fused)
+
+        if self.pool is None:
+            return self.backbone(x)
+
+        features = self.backbone.features(x)
+        if self.backbone_name == "densenet161":
+            features = F.relu(features, inplace=False)
+        pooled = self.pool(features)
+        if self.backbone_name == "convnext_base":
+            return self.backbone.classifier(pooled)
+        return self.backbone.classifier(torch.flatten(pooled, 1))
 
 
 def build_star_model(
@@ -309,16 +512,40 @@ def build_star_model(
     fine_tuned_stages: int | None = None,
     freeze_batch_norm: bool = True,
     init_state_dict: Mapping[str, torch.Tensor] | None = None,
+    pooling: str = "gap",
+    gem_p: float = 3.0,
+    use_hypercolumn: bool = False,
+    hypercolumn_stages: Sequence[int] | None = None,
 ) -> StarClassifier:
     """Construct a ``StarClassifier`` configured for one of the three training modes.
 
     Modes:
       - ``'from_scratch'``: random initialization, all stages trainable, BatchNorm active.
       - ``'transfer_learning'``: ImageNet-1K backbone frozen (``trainable_stages=0``),
-        only the classifier head trains.
+        only the classifier head (and optional pooling/hypercolumn fusion layers) trains.
       - ``'fine_tuning'``: unfreezes the last ``fine_tuned_stages`` stages (``None`` trains
         all stages) with ``freeze_batch_norm=True`` by default; pass ``init_state_dict``
         from the transfer-learning model to warm-start fine-tuning cleanly.
+
+    Args:
+        backbone_name: Registered backbone identifier from ``SUPPORTED_BACKBONES``.
+        mode: One of ``'from_scratch'``, ``'transfer_learning'``, or ``'fine_tuning'``.
+        num_classes: Number of target output classes.
+        dropout_rate: Dropout probability ahead of the linear classifier.
+        fine_tuned_stages: Number of trailing stages unfrozen in ``'fine_tuning'``.
+        freeze_batch_norm: Whether to freeze ``BatchNorm2d`` stats in ``'fine_tuning'``.
+        init_state_dict: Optional weights dictionary loaded before returning the model.
+        pooling: Spatial pooling strategy (``'gap'`` or ``'gem'``).
+        gem_p: Initial exponent for ``GeM2d`` when ``pooling='gem'``.
+        use_hypercolumn: Whether to enable multi-stage hypercolumn feature fusion.
+        hypercolumn_stages: Optional stage indices fused when ``use_hypercolumn=True``.
+
+    Returns:
+        Configured ``StarClassifier`` instance.
+
+    Raises:
+        ValueError: If ``mode``, ``backbone_name``, ``pooling``, ``gem_p``, or
+            ``hypercolumn_stages`` is invalid.
     """
     if mode not in VALID_TRAINING_MODES:
         raise ValueError(
@@ -333,6 +560,10 @@ def build_star_model(
             trainable_stages=None,
             dropout_rate=dropout_rate,
             freeze_batch_norm=False,
+            pooling=pooling,
+            gem_p=gem_p,
+            use_hypercolumn=use_hypercolumn,
+            hypercolumn_stages=hypercolumn_stages,
         )
     elif mode == "transfer_learning":
         model = StarClassifier(
@@ -342,6 +573,10 @@ def build_star_model(
             trainable_stages=0,
             dropout_rate=dropout_rate,
             freeze_batch_norm=False,
+            pooling=pooling,
+            gem_p=gem_p,
+            use_hypercolumn=use_hypercolumn,
+            hypercolumn_stages=hypercolumn_stages,
         )
     else:  # fine_tuning
         model = StarClassifier(
@@ -351,6 +586,10 @@ def build_star_model(
             trainable_stages=fine_tuned_stages,
             dropout_rate=dropout_rate,
             freeze_batch_norm=freeze_batch_norm,
+            pooling=pooling,
+            gem_p=gem_p,
+            use_hypercolumn=use_hypercolumn,
+            hypercolumn_stages=hypercolumn_stages,
         )
 
     if init_state_dict is not None:
@@ -365,13 +604,19 @@ def stage_layers(model: StarClassifier) -> dict[str, nn.Module]:
         model: ``StarClassifier`` instance whose feature stages and head are inspected.
 
     Returns:
-        Dictionary mapping human-readable stage labels (plus ``'Classifier'``) to
-        their corresponding ``nn.Module`` objects.
+        Dictionary mapping human-readable stage labels (plus optional pooling,
+        hypercolumn fusion norms, and ``'Classifier'``) to their ``nn.Module`` objects.
     """
     layers: dict[str, nn.Module] = {}
     for idx, (child_name, module) in enumerate(model.backbone.features.named_children()):
         label = f"Stage {idx}" if child_name.isdigit() else f"Stage {idx} ({child_name})"
         layers[label] = module
+    if model.pool is not None:
+        layers["Pooling (GeM)"] = model.pool
+    if model.hypercolumn_pools is not None and model.pooling == "gem":
+        layers["Hypercolumn Pooling (GeM)"] = model.hypercolumn_pools
+    if model.hypercolumn_norms is not None:
+        layers["Hypercolumn Norms"] = model.hypercolumn_norms
     layers["Classifier"] = model.backbone.classifier
     return layers
 
