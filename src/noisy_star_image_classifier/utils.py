@@ -2501,11 +2501,14 @@ def load_model_from_checkpoint(
     backbone_override: str | None = None,
     num_classes_override: int | None = None,
     dropout_override: float | None = None,
+    pooling_override: str | None = None,
+    gem_p_override: float | None = None,
 ) -> tuple[nn.Module, dict]:
     """Reconstruct an eval-mode ``StarClassifier`` directly from a saved checkpoint.
 
-    Reads architecture settings from ``payload['config']`` without downloading
-    pretrained weights, loads ``state_dict``, and switches the model to ``.eval()``.
+    Reads architecture settings (including optional ``pooling`` and ``gem_p``) from
+    ``payload['config']`` without downloading pretrained weights, loads
+    ``state_dict``, and switches the model to ``.eval()``.
 
     Args:
         checkpoint_path: Path to a ``.pt`` file produced by ``save_checkpoint()``
@@ -2514,6 +2517,9 @@ def load_model_from_checkpoint(
         backbone_override: Optional backbone name overriding ``config['backbone']``.
         num_classes_override: Optional class count overriding ``config['num_classes']``.
         dropout_override: Optional dropout rate overriding ``config['dropout']``.
+        pooling_override: Optional pooling mode overriding ``config['pooling']``
+            (defaults to ``'gap'`` for legacy checkpoints).
+        gem_p_override: Optional GeM exponent overriding ``config['gem_p']``.
 
     Returns:
         Tuple ``(model, payload)`` where ``model`` is in ``.eval()`` mode on
@@ -2540,6 +2546,11 @@ def load_model_from_checkpoint(
     dropout = float(
         dropout_override if dropout_override is not None else config.get("dropout", 0.1)
     )
+    pooling = str(
+        pooling_override if pooling_override is not None else (config.get("pooling") or "gap")
+    )
+    gem_p_raw = gem_p_override if gem_p_override is not None else config.get("gem_p")
+    gem_p = float(gem_p_raw) if gem_p_raw is not None else 3.0
 
     model = StarClassifier(
         backbone_name=str(backbone),
@@ -2548,6 +2559,8 @@ def load_model_from_checkpoint(
         trainable_stages=None,
         dropout_rate=dropout,
         freeze_batch_norm=False,
+        pooling=pooling,
+        gem_p=gem_p,
     )
     model.load_state_dict(payload["state_dict"])
     model = model.to(device).eval()

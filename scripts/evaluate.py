@@ -322,6 +322,9 @@ def inspect_checkpoint_specs(
         std = tuple(float(v) for v in cfg.get("std", IMAGENET_STD))
         gamma_raw = cfg.get("gamma")
         gamma = float(gamma_raw) if gamma_raw is not None else None
+        pooling = str(cfg.get("pooling") or "gap")
+        gem_p_raw = cfg.get("gem_p")
+        gem_p = float(gem_p_raw) if gem_p_raw is not None else None
         specs.append(
             {
                 "path": path,
@@ -331,6 +334,8 @@ def inspect_checkpoint_specs(
                 "fold": int(fold_val) if fold_val is not None else None,
                 "num_classes": int(cfg.get("num_classes", default_num_classes)),
                 "dropout": float(cfg.get("dropout", 0.1)),
+                "pooling": pooling,
+                "gem_p": gem_p,
                 "image_size": int(cfg.get("image_size", 256)),
                 "normalization": str(cfg.get("normalization", "imagenet")),
                 "gamma": gamma,
