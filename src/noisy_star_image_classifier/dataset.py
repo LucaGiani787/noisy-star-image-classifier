@@ -17,6 +17,7 @@ import torch
 from PIL import Image
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
+from torchvision import tv_tensors
 from torchvision.transforms import v2 as transforms
 
 from noisy_star_image_classifier.utils import (
@@ -416,34 +417,103 @@ def load_test_index(
     return test_df[["id", "relative_path"]].reset_index(drop=True)
 
 
+def _validate_gamma(gamma: float | None) -> float | None:
+    """Validate an optional gamma exponent for luminance-preserving power-law stretching.
+
+    Args:
+        gamma: Optional positive finite float exponent, or ``None`` to disable stretching.
+
+    Returns:
+        Validated float exponent or ``None``.
+
+    Raises:
+        ValueError: If ``gamma`` is non-finite or less than or equal to ``0.0``.
+    """
+    if gamma is None:
+        return None
+    val = float(gamma)
+    if not np.isfinite(val) or val <= 0.0:
+        raise ValueError(f"gamma must be finite and > 0.0 (or None); got {gamma!r}.")
+    return val
+
+
 def compute_fold_rgb_stats(
     metadata_dir: Path,
     train_df: pd.DataFrame,
+    data_dir: Path | None = None,
+    gamma: float | None = None,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     """Compute exact per-channel RGB mean and std strictly over ``train_df``.
 
-    Merges ``train_df`` IDs against ``image_stats.csv`` and pools channel
-    moments via the law of total variance without touching validation samples.
+    When ``gamma`` is ``None`` or ``1.0``, merges ``train_df`` IDs against
+    ``image_stats.csv`` and pools channel moments via the law of total variance
+    without touching validation samples. When a non-unit ``gamma`` is provided,
+    applies the exact luminance-preserving gamma stretch to each image in
+    ``train_df`` and computes exact pooled channel moments over the stretched
+    training images.
 
     Args:
         metadata_dir: Directory containing ``image_stats.csv``.
         train_df: Training-fold DataFrame containing an ``'id'`` column.
+        data_dir: Optional root image directory required when ``gamma`` is set
+            to a non-unit value so stretched training-fold stats can be computed.
+        gamma: Optional positive luminance-preserving gamma exponent.
 
     Returns:
         Tuple ``(mean_rgb, std_rgb)`` of 3-float tuples in ``[0, 1]`` scale.
+
+    Raises:
+        ValueError: If ``gamma`` is invalid, ``train_df`` is empty, or ``data_dir``
+            is missing when computing stretched training-fold RGB statistics.
     """
-    stats_df = pd.read_csv(Path(metadata_dir) / "image_stats.csv", dtype={"id": str})
-    fold_stats = train_df[["id"]].merge(stats_df, on="id", how="left", validate="one_to_one")
+    gamma_val = _validate_gamma(gamma)
+    if gamma_val is None or gamma_val == 1.0:
+        stats_df = pd.read_csv(Path(metadata_dir) / "image_stats.csv", dtype={"id": str})
+        fold_stats = train_df[["id"]].merge(stats_df, on="id", how="left", validate="one_to_one")
 
-    required_cols = ["mean_r", "mean_g", "mean_b", "std_r", "std_g", "std_b"]
-    assert fold_stats[required_cols].notna().all().all(), (
-        "Missing RGB statistics for one or more images in `train_df`."
-    )
+        required_cols = ["mean_r", "mean_g", "mean_b", "std_r", "std_g", "std_b"]
+        assert fold_stats[required_cols].notna().all().all(), (
+            "Missing RGB statistics for one or more images in `train_df`."
+        )
 
-    mean_rgb, std_rgb = compute_dataset_rgb_stats(fold_stats)
+        mean_rgb, std_rgb = compute_dataset_rgb_stats(fold_stats)
+        return (
+            (float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2])),
+            (float(std_rgb[0]), float(std_rgb[1]), float(std_rgb[2])),
+        )
+
+    if data_dir is None:
+        raise ValueError("`data_dir` is required to compute fold RGB stats when `gamma` is active.")
+    if train_df.empty:
+        raise ValueError("Cannot compute fold RGB statistics on an empty `train_df`.")
+
+    root = Path(data_dir)
+    if "relative_path" in train_df.columns:
+        paths = [root / str(p) for p in train_df["relative_path"].tolist()]
+    else:
+        paths = [image_path(root, "train", str(img_id)) for img_id in train_df["id"].tolist()]
+
+    stretch = GammaStretch(gamma=gamma_val)
+    channel_sum = np.zeros(3, dtype=np.float64)
+    channel_sq_sum = np.zeros(3, dtype=np.float64)
+    total_pixels = 0
+
+    for path in paths:
+        with Image.open(path) as im:
+            arr = np.asarray(im.convert("RGB"), dtype=np.uint8).copy()
+        tensor = torch.from_numpy(arr).permute(2, 0, 1).float().div_(255.0)
+        stretched = stretch(tensor).numpy().astype(np.float64, copy=False)
+        flat = stretched.reshape(3, -1)
+        channel_sum += flat.sum(axis=1)
+        channel_sq_sum += np.square(flat).sum(axis=1)
+        total_pixels += flat.shape[1]
+
+    mean_arr = channel_sum / float(total_pixels)
+    var_arr = np.maximum(channel_sq_sum / float(total_pixels) - np.square(mean_arr), 1e-12)
+    std_arr = np.sqrt(var_arr)
     return (
-        (float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2])),
-        (float(std_rgb[0]), float(std_rgb[1]), float(std_rgb[2])),
+        (float(mean_arr[0]), float(mean_arr[1]), float(mean_arr[2])),
+        (float(std_arr[0]), float(std_arr[1]), float(std_arr[2])),
     )
 
 
@@ -451,12 +521,32 @@ def get_normalization_stats(
     normalization: str = "imagenet",
     metadata_dir: Path | None = None,
     train_df: pd.DataFrame | None = None,
+    data_dir: Path | None = None,
+    gamma: float | None = None,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    """Return `(mean, std)` RGB normalization stats for `'imagenet'` or fold-specific `'dataset'`.
+    """Return ``(mean, std)`` RGB normalization stats for ``'imagenet'`` or fold-specific ``'dataset'``.
 
-    Use `'imagenet'` by default for pretrained backbones, or `'dataset'` to ablate
+    Use ``'imagenet'`` by default for pretrained backbones, or ``'dataset'`` to ablate
     fold-specific astronomical RGB statistics when fine-tuning or training from scratch.
+    When ``normalization='dataset'`` is combined with a non-unit ``gamma``, statistics
+    are computed strictly over the gamma-stretched ``train_df`` images.
+
+    Args:
+        normalization: Normalization mode (``'imagenet'`` or ``'dataset'``).
+        metadata_dir: Directory containing ``image_stats.csv`` (required for ``'dataset'``).
+        train_df: Gold training-fold DataFrame (required for ``'dataset'``).
+        data_dir: Optional root image directory used when ``normalization='dataset'``
+            and ``gamma`` is set to a non-unit value.
+        gamma: Optional positive luminance-preserving gamma exponent.
+
+    Returns:
+        Tuple ``(mean_rgb, std_rgb)`` of 3-float tuples in ``[0, 1]`` scale.
+
+    Raises:
+        ValueError: If ``normalization`` is unknown, ``gamma`` is invalid, or required
+            arguments for ``'dataset'`` normalization are missing.
     """
+    gamma_val = _validate_gamma(gamma)
     if normalization == "imagenet":
         return IMAGENET_MEAN, IMAGENET_STD
     if normalization == "dataset":
@@ -464,7 +554,12 @@ def get_normalization_stats(
             raise ValueError(
                 "`metadata_dir` and `train_df` are required when `normalization='dataset'`."
             )
-        return compute_fold_rgb_stats(metadata_dir, train_df)
+        return compute_fold_rgb_stats(
+            metadata_dir=metadata_dir,
+            train_df=train_df,
+            data_dir=data_dir,
+            gamma=gamma_val,
+        )
     raise ValueError(
         f"Unknown normalization {normalization!r}. Valid choices: {sorted(VALID_NORMALIZATIONS)}."
     )
@@ -605,33 +700,96 @@ class RandomRot90(nn.Module):
         return torch.rot90(x, k=k, dims=(-2, -1)) if k > 0 else x
 
 
+class GammaStretch(nn.Module):
+    """Luminance-preserving power-law (gamma) stretch on ``[0, 1]`` RGB image tensors.
+
+    Computes per-pixel mean intensity ``I = (R + G + B) / 3`` and scales all three
+    channels by the shared factor ``s = I**(gamma - 1)`` so unsaturated pixels keep
+    exact ``R:G:B`` color ratios. Results are clamped back into ``[0, 1]`` before
+    normalization (preventing overshoots above ``1.0`` when ``gamma < 1``), and pure
+    black pixels (``I <= eps``) map safely to ``0.0`` without NaNs. Pickle-safe for
+    ``DataLoader`` worker processes.
+    """
+
+    def __init__(self, gamma: float, eps: float = 1e-6) -> None:
+        """Initialize the luminance-preserving gamma stretch transform.
+
+        Args:
+            gamma: Positive finite power-law exponent (``< 1`` brightens faint
+                structures; ``> 1`` darkens bright cores and background; ``1.0``
+                acts as identity).
+            eps: Small positive floor guarding against ``0**(negative)`` overflows.
+
+        Raises:
+            ValueError: If ``gamma`` or ``eps`` is non-finite or ``<= 0.0``.
+        """
+        super().__init__()
+        gamma_val = _validate_gamma(gamma)
+        assert gamma_val is not None
+        if not np.isfinite(eps) or eps <= 0.0:
+            raise ValueError(f"eps must be finite and > 0.0; got {eps!r}.")
+        self.gamma = gamma_val
+        self.eps = float(eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply luminance-preserving gamma stretching to a ``[0, 1]`` float RGB tensor.
+
+        Args:
+            x: Float tensor of shape ``(C, H, W)`` or ``(B, C, H, W)`` in ``[0, 1]``.
+
+        Returns:
+            Gamma-stretched tensor clamped to ``[0.0, 1.0]`` with the same shape
+            and wrapper type as ``x``.
+        """
+        is_tv_image = isinstance(x, tv_tensors.Image)
+        x_clamped = x.clamp(0.0, 1.0)
+        if self.gamma == 1.0:
+            out = x_clamped
+        else:
+            intensity = x_clamped.mean(dim=-3, keepdim=True)
+            safe_intensity = intensity.clamp(min=self.eps)
+            scale = torch.where(
+                intensity > self.eps,
+                safe_intensity.pow(self.gamma - 1.0),
+                torch.zeros_like(intensity),
+            )
+            out = (x_clamped * scale).clamp(0.0, 1.0)
+        return tv_tensors.wrap(out, like=x) if is_tv_image else out
+
+
 def get_eval_transforms(
     image_size: int = 256,
     mean: Sequence[float] = IMAGENET_MEAN,
     std: Sequence[float] = IMAGENET_STD,
+    gamma: float | None = None,
 ) -> transforms.Compose:
     """Build deterministic preprocessing for validation and test inference.
 
     Converts a PIL image into a ``[0, 1]`` float32 CHW tensor (resizing only
-    when ``image_size != 256``) and applies per-channel normalization.
+    when ``image_size != 256``), optionally applies luminance-preserving gamma
+    stretching, and applies per-channel normalization.
 
     Args:
         image_size: Target square spatial resolution in pixels.
         mean: Per-channel RGB normalization mean.
         std: Per-channel RGB normalization standard deviation.
+        gamma: Optional positive luminance-preserving power-law stretch exponent
+            applied in ``[0, 1]`` space prior to normalization (``None`` disables).
 
     Returns:
         Composed ``torchvision.transforms.v2`` transform pipeline.
+
+    Raises:
+        ValueError: If ``gamma`` is non-finite or ``<= 0.0``.
     """
+    gamma_val = _validate_gamma(gamma)
     ops: list[Callable] = [transforms.ToImage()]
     if image_size != 256:
         ops.append(transforms.Resize((image_size, image_size), antialias=True))
-    ops.extend(
-        [
-            transforms.ToDtype(torch.float32, scale=True),
-            transforms.Normalize(mean=list(mean), std=list(std)),
-        ]
-    )
+    ops.append(transforms.ToDtype(torch.float32, scale=True))
+    if gamma_val is not None and gamma_val != 1.0:
+        ops.append(GammaStretch(gamma=gamma_val))
+    ops.append(transforms.Normalize(mean=list(mean), std=list(std)))
     return transforms.Compose(ops)
 
 
@@ -681,6 +839,7 @@ def get_train_transforms(
     std: Sequence[float] = IMAGENET_STD,
     preset: str | Sequence[str] = "geometric",
     normalization: str = "imagenet",
+    gamma: float | None = None,
     *,
     hflip_p: float = 0.5,
     vflip_p: float = 0.5,
@@ -700,29 +859,55 @@ def get_train_transforms(
 ) -> transforms.Compose:
     """Build a composable training transform pipeline with optional per-transform overrides.
 
-    `preset` accepts:
-      - An atomic family: `'geometric'`, `'photometric'`, `'erasing'`, `'cutouts'`.
-      - A shortcut: `'none'`, `'three_families'`, `'all'`.
-      - Any sequence of families, e.g. `['geometric', 'photometric']`.
+    ``preset`` accepts an atomic family (``'geometric'``, ``'photometric'``,
+    ``'erasing'``, ``'cutouts'``), a shortcut (``'none'``, ``'three_families'``,
+    ``'all'``), or any sequence combining family names. When ``gamma`` is set,
+    luminance-preserving power-law stretching runs immediately after ``[0, 1]``
+    scaling and prior to augmentations and channel normalization.
 
-    Erasing placement rule:
-      - `erasing` (`value=0.0`): applied before `Normalize` when `normalization='imagenet'`
-        (pure black sky patch), and after `Normalize` when `normalization='dataset'` (channel mean).
-      - `cutouts` (`value='random'`): always applied after `Normalize` because torchvision
-        samples standard normal N(0, 1) noise.
+    Args:
+        image_size: Target square spatial resolution in pixels.
+        mean: Per-channel RGB normalization mean.
+        std: Per-channel RGB normalization standard deviation.
+        preset: Augmentation preset shortcut or sequence of atomic family names.
+        normalization: Normalization mode (``'imagenet'`` or ``'dataset'``).
+        gamma: Optional positive luminance-preserving gamma exponent (``None`` disables).
+        hflip_p: Horizontal flip probability for ``'geometric'``.
+        vflip_p: Vertical flip probability for ``'geometric'``.
+        rot90: Whether to apply lossless random 90-degree rotations for ``'geometric'``.
+        degrees: Random affine rotation range in degrees.
+        translate: Optional affine translation fraction tuple.
+        scale: Optional affine scale range tuple.
+        brightness: ColorJitter brightness jitter factor for ``'photometric'``.
+        contrast: ColorJitter contrast jitter factor for ``'photometric'``.
+        saturation: ColorJitter saturation jitter factor for ``'photometric'``.
+        hue: ColorJitter hue jitter factor for ``'photometric'``.
+        erasing_p: Probability for sky-matched ``RandomErasing`` in ``'erasing'``.
+        erasing_scale: Area fraction range for ``'erasing'``.
+        num_cutouts: Number of small noise cutout patches in ``'cutouts'``.
+        cutout_p: Per-patch application probability for ``'cutouts'``.
+        cutout_scale: Area fraction range for each patch in ``'cutouts'``.
+
+    Returns:
+        Composed ``torchvision.transforms.v2`` transform pipeline.
+
+    Raises:
+        ValueError: If ``normalization``, ``preset``, or ``gamma`` is invalid.
     """
     if normalization not in VALID_NORMALIZATIONS:
         raise ValueError(
             f"Unknown normalization {normalization!r}. "
             f"Valid choices: {sorted(VALID_NORMALIZATIONS)}."
         )
-
+    gamma_val = _validate_gamma(gamma)
     families = _resolve_augmentation_families(preset)
 
     ops: list[Callable] = [transforms.ToImage()]
     if image_size != 256:
         ops.append(transforms.Resize((image_size, image_size), antialias=True))
     ops.append(transforms.ToDtype(torch.float32, scale=True))
+    if gamma_val is not None and gamma_val != 1.0:
+        ops.append(GammaStretch(gamma=gamma_val))
 
     # 1. Geometric family (applied on [0, 1] float tensors)
     if "geometric" in families:
@@ -860,6 +1045,7 @@ def create_fold_dataloaders(
     pseudo_weight: float = 0.5,
     pseudo_confidence_weighting: bool = False,
     normalization: str = "imagenet",
+    gamma: float | None = None,
     num_classes: int = 10,
     num_workers: int = 0,
     pin_memory: bool | None = None,
@@ -871,10 +1057,11 @@ def create_fold_dataloaders(
     """Build reproducible ``(train_loader, val_loader, split_info)`` for a single CV fold.
 
     Supports independent train-split filtering (``exclude_issues``), leak-free
-    validation-split filtering (``exclude_val_issues``), and optional train-only
-    pseudo-labeled test sample merging with per-sample loss weighting
-    (``pseudo_weight`` and ``pseudo_confidence_weighting``). Dataset RGB
-    normalization statistics remain strictly fit on labeled gold training images.
+    validation-split filtering (``exclude_val_issues``), optional luminance-preserving
+    gamma stretching (``gamma``), and optional train-only pseudo-labeled test sample
+    merging with per-sample loss weighting (``pseudo_weight`` and
+    ``pseudo_confidence_weighting``). Dataset RGB normalization statistics remain
+    strictly fit on labeled gold training images (applying ``gamma`` first when active).
     Extra keyword arguments (``augmentation_kwargs``) are forwarded directly to
     ``get_train_transforms()``.
 
@@ -898,6 +1085,8 @@ def create_fold_dataloaders(
         pseudo_confidence_weighting: If True, multiply each pseudo-label sample
             weight by its teacher confidence score.
         normalization: Normalization mode (``'imagenet'`` or ``'dataset'``).
+        gamma: Optional positive luminance-preserving gamma stretch exponent
+            (``None`` disables; keep mild such as ``0.75-0.90`` or ``1.10-1.25``).
         num_classes: Total number of target classes.
         num_workers: Number of DataLoader background worker processes.
         pin_memory: Optional CUDA pinned-memory override; defaults to ``torch.cuda.is_available()``.
@@ -909,13 +1098,14 @@ def create_fold_dataloaders(
     Returns:
         Tuple ``(train_loader, val_loader, split_info)`` where ``split_info``
         records gold/pseudo sample counts, weighting settings, active exclusion
-        lists, normalization statistics, per-class counts, and balanced class weights.
+        lists, normalization and gamma settings, per-class counts, and balanced class weights.
 
     Raises:
-        ValueError: If ``pseudo_weight <= 0.0`` or is non-finite.
+        ValueError: If ``pseudo_weight <= 0.0``, ``gamma`` is invalid, or parameters are non-finite.
     """
     if not np.isfinite(pseudo_weight) or pseudo_weight <= 0.0:
         raise ValueError(f"pseudo_weight must be finite and > 0.0; got {pseudo_weight}.")
+    gamma_val = _validate_gamma(gamma)
 
     train_df, val_df = load_fold_split(
         metadata_dir,
@@ -951,6 +1141,8 @@ def create_fold_dataloaders(
         normalization=normalization,
         metadata_dir=metadata_dir,
         train_df=gold_train_df,
+        data_dir=data_dir,
+        gamma=gamma_val,
     )
 
     train_tf = get_train_transforms(
@@ -959,9 +1151,10 @@ def create_fold_dataloaders(
         std=std,
         preset=augmentation,
         normalization=normalization,
+        gamma=gamma_val,
         **augmentation_kwargs,
     )
-    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std)
+    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std, gamma=gamma_val)
 
     train_ds = StarImageDataset(
         data_dir,
@@ -1024,6 +1217,7 @@ def create_fold_dataloaders(
         "pseudo_weight": float(pseudo_weight) if use_sample_weights else None,
         "pseudo_confidence_weighting": bool(pseudo_confidence_weighting) if use_sample_weights else False,
         "normalization": normalization,
+        "gamma": gamma_val,
         "mean": mean,
         "std": std,
         "image_size": image_size,
@@ -1048,6 +1242,7 @@ def create_test_dataloader(
     image_size: int = 256,
     mean: Sequence[float] = IMAGENET_MEAN,
     std: Sequence[float] = IMAGENET_STD,
+    gamma: float | None = None,
     num_workers: int = 0,
     pin_memory: bool | None = None,
 ) -> DataLoader:
@@ -1060,6 +1255,7 @@ def create_test_dataloader(
         image_size: Target spatial resolution matching the trained model.
         mean: Per-channel RGB normalization mean used during training.
         std: Per-channel RGB normalization std used during training.
+        gamma: Optional luminance-preserving gamma exponent matching the trained model.
         num_workers: Number of background worker processes.
         pin_memory: Optional override for CUDA pinned memory; defaults to
             ``torch.cuda.is_available()``.
@@ -1069,7 +1265,7 @@ def create_test_dataloader(
         ``test_index.csv``.
     """
     test_df = load_test_index(metadata_dir, data_dir=data_dir)
-    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std)
+    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std, gamma=gamma)
     test_ds = StarImageDataset(
         data_dir,
         test_df,

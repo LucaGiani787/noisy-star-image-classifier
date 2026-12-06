@@ -320,6 +320,8 @@ def inspect_checkpoint_specs(
         fold_val = cfg.get("fold") if cfg.get("fold") is not None else fold_override
         mean = tuple(float(v) for v in cfg.get("mean", IMAGENET_MEAN))
         std = tuple(float(v) for v in cfg.get("std", IMAGENET_STD))
+        gamma_raw = cfg.get("gamma")
+        gamma = float(gamma_raw) if gamma_raw is not None else None
         specs.append(
             {
                 "path": path,
@@ -331,6 +333,7 @@ def inspect_checkpoint_specs(
                 "dropout": float(cfg.get("dropout", 0.1)),
                 "image_size": int(cfg.get("image_size", 256)),
                 "normalization": str(cfg.get("normalization", "imagenet")),
+                "gamma": gamma,
                 "mean": mean,
                 "std": std,
             }
@@ -348,6 +351,7 @@ def _build_val_loader(
     batch_size: int,
     num_workers: int,
     pin_memory: bool,
+    gamma: float | None = None,
     exclude_val_issues: Sequence[str] | None = None,
 ) -> DataLoader:
     """Build a deterministic validation DataLoader for one CV fold.
@@ -362,6 +366,7 @@ def _build_val_loader(
         batch_size: Evaluation batch size.
         num_workers: Number of DataLoader worker processes.
         pin_memory: Whether to enable pinned host memory for CUDA transfers.
+        gamma: Optional luminance-preserving gamma exponent stored with the checkpoint.
         exclude_val_issues: Optional quality issue names excluded from validation
             using fold-aligned training thresholds.
 
@@ -374,7 +379,7 @@ def _build_val_loader(
         exclude_issues=None,
         exclude_val_issues=exclude_val_issues,
     )
-    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std)
+    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std, gamma=gamma)
     val_ds = StarImageDataset(
         data_dir=data_dir,
         df=val_df,
@@ -450,7 +455,7 @@ def evaluate_oof(
         ref_labels: np.ndarray | None = None
 
         for spec in fold_specs:
-            cache_key = (spec["image_size"], spec["mean"], spec["std"])
+            cache_key = (spec["image_size"], spec["mean"], spec["std"], spec["gamma"])
             if cache_key not in loader_cache:
                 loader_cache[cache_key] = _build_val_loader(
                     data_dir=data_dir,
@@ -462,6 +467,7 @@ def evaluate_oof(
                     batch_size=batch_size,
                     num_workers=num_workers,
                     pin_memory=pin_memory,
+                    gamma=spec["gamma"],
                     exclude_val_issues=exclude_val_issues,
                 )
 
@@ -567,7 +573,7 @@ def run_test_inference(
     ref_ids: list[str] | None = None
 
     for idx, spec in enumerate(specs, start=1):
-        cache_key = (spec["image_size"], spec["mean"], spec["std"])
+        cache_key = (spec["image_size"], spec["mean"], spec["std"], spec["gamma"])
         if cache_key not in loader_cache:
             loader_cache[cache_key] = create_test_dataloader(
                 data_dir=data_dir,
@@ -576,6 +582,7 @@ def run_test_inference(
                 image_size=spec["image_size"],
                 mean=spec["mean"],
                 std=spec["std"],
+                gamma=spec["gamma"],
                 num_workers=num_workers,
                 pin_memory=pin_memory,
             )
