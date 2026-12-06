@@ -2503,12 +2503,15 @@ def load_model_from_checkpoint(
     dropout_override: float | None = None,
     pooling_override: str | None = None,
     gem_p_override: float | None = None,
+    use_hypercolumn_override: bool | None = None,
+    hypercolumn_stages_override: Sequence[int] | None = None,
 ) -> tuple[nn.Module, dict]:
     """Reconstruct an eval-mode ``StarClassifier`` directly from a saved checkpoint.
 
-    Reads architecture settings (including optional ``pooling`` and ``gem_p``) from
-    ``payload['config']`` without downloading pretrained weights, loads
-    ``state_dict``, and switches the model to ``.eval()``.
+    Reads architecture settings (including optional ``pooling``, ``gem_p``,
+    ``use_hypercolumn``, and ``hypercolumn_stages``) from ``payload['config']``
+    without downloading pretrained weights, loads ``state_dict``, and switches
+    the model to ``.eval()``.
 
     Args:
         checkpoint_path: Path to a ``.pt`` file produced by ``save_checkpoint()``
@@ -2520,6 +2523,10 @@ def load_model_from_checkpoint(
         pooling_override: Optional pooling mode overriding ``config['pooling']``
             (defaults to ``'gap'`` for legacy checkpoints).
         gem_p_override: Optional GeM exponent overriding ``config['gem_p']``.
+        use_hypercolumn_override: Optional override for ``config['use_hypercolumn']``
+            (defaults to ``False`` for legacy checkpoints).
+        hypercolumn_stages_override: Optional stage indices overriding
+            ``config['hypercolumn_stages']``.
 
     Returns:
         Tuple ``(model, payload)`` where ``model`` is in ``.eval()`` mode on
@@ -2551,6 +2558,16 @@ def load_model_from_checkpoint(
     )
     gem_p_raw = gem_p_override if gem_p_override is not None else config.get("gem_p")
     gem_p = float(gem_p_raw) if gem_p_raw is not None else 3.0
+    use_hypercolumn = bool(
+        use_hypercolumn_override
+        if use_hypercolumn_override is not None
+        else config.get("use_hypercolumn", False)
+    )
+    hc_stages = (
+        hypercolumn_stages_override
+        if hypercolumn_stages_override is not None
+        else config.get("hypercolumn_stages")
+    )
 
     model = StarClassifier(
         backbone_name=str(backbone),
@@ -2561,6 +2578,8 @@ def load_model_from_checkpoint(
         freeze_batch_norm=False,
         pooling=pooling,
         gem_p=gem_p,
+        use_hypercolumn=use_hypercolumn,
+        hypercolumn_stages=hc_stages,
     )
     model.load_state_dict(payload["state_dict"])
     model = model.to(device).eval()
