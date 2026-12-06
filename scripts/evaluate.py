@@ -48,14 +48,19 @@ from noisy_star_image_classifier.utils import (
     IMAGENET_MEAN,
     IMAGENET_STD,
     apply_plot_style,
+    apply_temperature,
     blend_probabilities,
     compute_classification_metrics,
+    compute_ece,
     compute_score,
     export_submission,
+    fit_temperature,
     get_device,
     load_checkpoint,
     load_model_from_checkpoint,
     plot_confusion_matrix,
+    plot_reliability_diagram,
+    predict_logits,
     predict_proba,
     print_classification_metrics,
     set_seed,
@@ -160,6 +165,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(VALID_TRAIN_ONLY_ISSUES),
         default=None,
         help="Optional quality issues excluded from OOF validation using fold-aligned training thresholds.",
+    )
+    parser.add_argument(
+        "--calibrate-temperature",
+        action="store_true",
+        help="Fit leak-free post-hoc temperature scaling on held-out OOF logits before blending and test inference.",
     )
     parser.add_argument("--skip-test", action="store_true", help="Skip test inference and CSV export.")
     parser.add_argument("--num-classes", type=int, default=10)
@@ -320,6 +330,14 @@ def inspect_checkpoint_specs(
         fold_val = cfg.get("fold") if cfg.get("fold") is not None else fold_override
         mean = tuple(float(v) for v in cfg.get("mean", IMAGENET_MEAN))
         std = tuple(float(v) for v in cfg.get("std", IMAGENET_STD))
+        gamma_raw = cfg.get("gamma")
+        gamma = float(gamma_raw) if gamma_raw is not None else None
+        pooling = str(cfg.get("pooling") or "gap")
+        gem_p_raw = cfg.get("gem_p")
+        gem_p = float(gem_p_raw) if gem_p_raw is not None else None
+        use_hypercolumn = bool(cfg.get("use_hypercolumn", False))
+        hc_stages_raw = cfg.get("hypercolumn_stages")
+        hypercolumn_stages = [int(s) for s in hc_stages_raw] if hc_stages_raw is not None else None
         specs.append(
             {
                 "path": path,
@@ -329,10 +347,16 @@ def inspect_checkpoint_specs(
                 "fold": int(fold_val) if fold_val is not None else None,
                 "num_classes": int(cfg.get("num_classes", default_num_classes)),
                 "dropout": float(cfg.get("dropout", 0.1)),
+                "pooling": pooling,
+                "gem_p": gem_p,
+                "use_hypercolumn": use_hypercolumn,
+                "hypercolumn_stages": hypercolumn_stages,
                 "image_size": int(cfg.get("image_size", 256)),
                 "normalization": str(cfg.get("normalization", "imagenet")),
+                "gamma": gamma,
                 "mean": mean,
                 "std": std,
+                "temperature": 1.0,
             }
         )
     return specs
@@ -348,6 +372,7 @@ def _build_val_loader(
     batch_size: int,
     num_workers: int,
     pin_memory: bool,
+    gamma: float | None = None,
     exclude_val_issues: Sequence[str] | None = None,
 ) -> DataLoader:
     """Build a deterministic validation DataLoader for one CV fold.
@@ -362,6 +387,7 @@ def _build_val_loader(
         batch_size: Evaluation batch size.
         num_workers: Number of DataLoader worker processes.
         pin_memory: Whether to enable pinned host memory for CUDA transfers.
+        gamma: Optional luminance-preserving gamma exponent stored with the checkpoint.
         exclude_val_issues: Optional quality issue names excluded from validation
             using fold-aligned training thresholds.
 
@@ -374,7 +400,7 @@ def _build_val_loader(
         exclude_issues=None,
         exclude_val_issues=exclude_val_issues,
     )
-    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std)
+    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std, gamma=gamma)
     val_ds = StarImageDataset(
         data_dir=data_dir,
         df=val_df,
@@ -402,9 +428,15 @@ def evaluate_oof(
     num_workers: int,
     num_classes: int,
     exclude_val_issues: Sequence[str] | None = None,
+    calibrate_temperature: bool = False,
     max_batches: int | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """Compute leak-free Out-Of-Fold predictions by evaluating each fold with its held-out checkpoints.
+
+    When ``calibrate_temperature=True``, fits a single positive temperature scalar
+    strictly on each checkpoint's held-out validation logits before blending, records
+    per-checkpoint and overall pre/post NLL and ECE metrics, and returns calibrated
+    temperatures inside ``oof_summary['checkpoint_temperatures']``.
 
     Args:
         specs: Checkpoint metadata dictionaries produced by ``inspect_checkpoint_specs()``.
@@ -417,11 +449,13 @@ def evaluate_oof(
         num_classes: Number of target classes.
         exclude_val_issues: Optional quality issue names excluded from OOF validation
             using each fold's training-derived thresholds.
+        calibrate_temperature: If True, perform post-hoc temperature scaling per
+            checkpoint on its held-out validation logits.
         max_batches: Optional batch cap for dry runs.
 
     Returns:
         Tuple ``(oof_df, oof_summary)`` containing stacked per-sample OOF
-        predictions and global/per-fold classification metrics.
+        predictions and global/per-fold classification (and optional calibration) metrics.
 
     Raises:
         ValueError: If no checkpoint carries a valid ``fold`` index.
@@ -440,17 +474,22 @@ def evaluate_oof(
     pin_memory = device.type == "cuda"
     oof_tables: list[pd.DataFrame] = []
     per_fold_metrics: dict[str, dict] = {}
+    raw_probs_all: list[np.ndarray] = []
+    cal_probs_all: list[np.ndarray] = []
+    labels_all: list[np.ndarray] = []
+    checkpoint_temperatures: dict[str, dict] = {}
 
     for fold in sorted(by_fold):
         fold_specs = by_fold[fold]
         loader_cache: dict[tuple, DataLoader] = {}
         fold_probs_list: list[np.ndarray] = []
+        fold_raw_probs_list: list[np.ndarray] = []
         fold_weights: list[float] = []
         ref_ids: list[str] | None = None
         ref_labels: np.ndarray | None = None
 
         for spec in fold_specs:
-            cache_key = (spec["image_size"], spec["mean"], spec["std"])
+            cache_key = (spec["image_size"], spec["mean"], spec["std"], spec["gamma"])
             if cache_key not in loader_cache:
                 loader_cache[cache_key] = _build_val_loader(
                     data_dir=data_dir,
@@ -462,6 +501,7 @@ def evaluate_oof(
                     batch_size=batch_size,
                     num_workers=num_workers,
                     pin_memory=pin_memory,
+                    gamma=spec["gamma"],
                     exclude_val_issues=exclude_val_issues,
                 )
 
@@ -472,13 +512,22 @@ def evaluate_oof(
                 num_classes_override=spec["num_classes"],
                 dropout_override=spec["dropout"],
             )
-            out = predict_proba(
-                model,
-                loader_cache[cache_key],
-                device=device,
-                tta_mode=tta_mode,
-                max_batches=max_batches,
-            )
+            if calibrate_temperature:
+                out = predict_logits(
+                    model,
+                    loader_cache[cache_key],
+                    device=device,
+                    tta_mode=tta_mode,
+                    max_batches=max_batches,
+                )
+            else:
+                out = predict_proba(
+                    model,
+                    loader_cache[cache_key],
+                    device=device,
+                    tta_mode=tta_mode,
+                    max_batches=max_batches,
+                )
             del model
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -491,11 +540,24 @@ def evaluate_oof(
                 assert out["ids"] == ref_ids, f"Validation ID mismatch on fold {fold}."
                 assert np.array_equal(out["labels"], ref_labels), f"Label mismatch on fold {fold}."
 
-            fold_probs_list.append(out["probs"])
+            if calibrate_temperature:
+                opt_temp, cal_summary = fit_temperature(out["logits"], out["labels"])
+                probs_use = apply_temperature(out["logits"], opt_temp)
+                checkpoint_temperatures[str(spec["path"])] = cal_summary
+                fold_raw_probs_list.append(out["probs"])
+                fold_probs_list.append(probs_use)
+            else:
+                fold_probs_list.append(out["probs"])
             fold_weights.append(spec["weight"])
 
         assert ref_ids is not None and ref_labels is not None
         blended_probs = blend_probabilities(fold_probs_list, weights=fold_weights)
+        if calibrate_temperature:
+            blended_raw = blend_probabilities(fold_raw_probs_list, weights=fold_weights)
+            raw_probs_all.append(blended_raw)
+            cal_probs_all.append(blended_probs)
+            labels_all.append(ref_labels)
+
         preds = blended_probs.argmax(axis=1).astype(np.int64)
         fold_metrics = compute_classification_metrics(ref_labels, preds)
         per_fold_metrics[str(fold)] = {
@@ -521,12 +583,38 @@ def evaluate_oof(
         oof_df["label"].to_numpy(),
         oof_df["pred"].to_numpy(),
     )
+    calibration_summary: dict | None = None
+    if calibrate_temperature and raw_probs_all:
+        raw_cat = np.concatenate(raw_probs_all, axis=0)
+        cal_cat = np.concatenate(cal_probs_all, axis=0)
+        y_cat = np.concatenate(labels_all, axis=0)
+        eps = 1e-12
+        nll_before = float(-np.log(np.clip(raw_cat[np.arange(len(y_cat)), y_cat], eps, 1.0)).mean())
+        nll_after = float(-np.log(np.clip(cal_cat[np.arange(len(y_cat)), y_cat], eps, 1.0)).mean())
+        ece_before = compute_ece(raw_cat, y_cat)
+        ece_after = compute_ece(cal_cat, y_cat)
+        temps = [info["temperature"] for info in checkpoint_temperatures.values()]
+        calibration_summary = {
+            "mean_temperature": round(float(np.mean(temps)), 6),
+            "nll_before": round(nll_before, 6),
+            "nll_after": round(nll_after, 6),
+            "nll_delta": round(nll_after - nll_before, 6),
+            "ece_before": round(ece_before, 6),
+            "ece_after": round(ece_after, 6),
+            "ece_delta": round(ece_after - ece_before, 6),
+            "per_checkpoint": checkpoint_temperatures,
+            "_raw_probs": raw_cat,
+            "_cal_probs": cal_cat,
+            "_labels": y_cat,
+        }
+
     summary = {
         "tta_mode": tta_mode,
         "folds_evaluated": sorted(by_fold),
         "n_oof_samples": int(len(oof_df)),
         "overall_metrics": overall_metrics,
         "per_fold_metrics": per_fold_metrics,
+        "calibration": calibration_summary,
     }
     return oof_df, summary
 
@@ -567,7 +655,7 @@ def run_test_inference(
     ref_ids: list[str] | None = None
 
     for idx, spec in enumerate(specs, start=1):
-        cache_key = (spec["image_size"], spec["mean"], spec["std"])
+        cache_key = (spec["image_size"], spec["mean"], spec["std"], spec["gamma"])
         if cache_key not in loader_cache:
             loader_cache[cache_key] = create_test_dataloader(
                 data_dir=data_dir,
@@ -576,13 +664,15 @@ def run_test_inference(
                 image_size=spec["image_size"],
                 mean=spec["mean"],
                 std=spec["std"],
+                gamma=spec["gamma"],
                 num_workers=num_workers,
                 pin_memory=pin_memory,
             )
 
+        temp = float(spec.get("temperature", 1.0))
         print(
             f"[Test {idx}/{len(specs)}] {spec['backbone']} (fold={spec['fold']}, "
-            f"weight={spec['weight']:.3g}, tta={tta_mode}) <- {spec['path'].name}"
+            f"weight={spec['weight']:.3g}, tta={tta_mode}, T={temp:.3f}) <- {spec['path'].name}"
         )
         model, _ = load_model_from_checkpoint(
             spec["path"],
@@ -591,13 +681,24 @@ def run_test_inference(
             num_classes_override=spec["num_classes"],
             dropout_override=spec["dropout"],
         )
-        out = predict_proba(
-            model,
-            loader_cache[cache_key],
-            device=device,
-            tta_mode=tta_mode,
-            max_batches=max_batches,
-        )
+        if temp != 1.0:
+            out = predict_logits(
+                model,
+                loader_cache[cache_key],
+                device=device,
+                tta_mode=tta_mode,
+                max_batches=max_batches,
+            )
+            test_probs_i = apply_temperature(out["logits"], temp)
+        else:
+            out = predict_proba(
+                model,
+                loader_cache[cache_key],
+                device=device,
+                tta_mode=tta_mode,
+                max_batches=max_batches,
+            )
+            test_probs_i = out["probs"]
         del model
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -608,7 +709,7 @@ def run_test_inference(
         else:
             assert out["ids"] == ref_ids, f"Test ID order mismatch for checkpoint {spec['path']}."
 
-        probs_list.append(out["probs"])
+        probs_list.append(test_probs_i)
         weights.append(spec["weight"])
 
     assert ref_ids is not None
@@ -633,6 +734,10 @@ def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     if args.skip_oof and args.skip_test:
         raise ValueError("Cannot pass both --skip-oof and --skip-test; nothing to run.")
+    if args.calibrate_temperature and args.skip_oof:
+        raise ValueError(
+            "--calibrate-temperature fits temperatures on OOF validation logits and cannot be combined with --skip-oof."
+        )
 
     apply_plot_style()
     set_seed(args.seed)
@@ -688,6 +793,7 @@ def main(argv: list[str] | None = None) -> None:
                     num_workers=args.num_workers,
                     num_classes=args.num_classes,
                     exclude_val_issues=args.exclude_val_issues,
+                    calibrate_temperature=args.calibrate_temperature,
                     max_batches=args.max_batches,
                 )
                 score = compute_score(
@@ -716,7 +822,31 @@ def main(argv: list[str] | None = None) -> None:
                 num_workers=args.num_workers,
                 num_classes=args.num_classes,
                 exclude_val_issues=args.exclude_val_issues,
+                calibrate_temperature=args.calibrate_temperature,
                 max_batches=args.max_batches,
+            )
+
+        if args.calibrate_temperature and oof_summary.get("calibration") is not None:
+            cal_info = oof_summary["calibration"]
+            per_ckpt = cal_info["per_checkpoint"]
+            for spec in specs:
+                key = str(spec["path"])
+                if key in per_ckpt:
+                    spec["temperature"] = float(per_ckpt[key]["temperature"])
+                    spec["calibration"] = per_ckpt[key]
+            print(
+                f"\n=== Post-Hoc Temperature Calibration (mean T={cal_info['mean_temperature']:.4f}) ===\n"
+                f"  OOF NLL: {cal_info['nll_before']:.4f} -> {cal_info['nll_after']:.4f} ({cal_info['nll_delta']:+.4f})\n"
+                f"  OOF ECE: {cal_info['ece_before']:.4f} -> {cal_info['ece_after']:.4f} ({cal_info['ece_delta']:+.4f})"
+            )
+            plot_reliability_diagram(
+                probs_before=cal_info.pop("_raw_probs"),
+                labels=cal_info.pop("_labels"),
+                probs_after=cal_info.pop("_cal_probs"),
+                temperature=cal_info["mean_temperature"],
+                title=f"OOF Reliability Diagram (TTA={selected_tta})",
+                save_path=output_dir / "oof_reliability_diagram.png",
+                show=False,
             )
 
         y_true = oof_df["label"].to_numpy()
@@ -789,20 +919,25 @@ def main(argv: list[str] | None = None) -> None:
 
         if args.save_probs:
             probs_path = output_dir / "test_probabilities.npz"
-            np.savez_compressed(
-                probs_path,
-                ids=np.asarray(test_ids, dtype=str),
-                probs=test_probs,
-                checkpoints=np.asarray([str(s["path"]) for s in specs], dtype=str),
-                weights=np.asarray([s["weight"] for s in specs], dtype=np.float32),
-                tta_mode=np.asarray(selected_tta),
-            )
+            save_kwargs = {
+                "ids": np.asarray(test_ids, dtype=str),
+                "probs": test_probs,
+                "checkpoints": np.asarray([str(s["path"]) for s in specs], dtype=str),
+                "weights": np.asarray([s["weight"] for s in specs], dtype=np.float32),
+                "tta_mode": np.asarray(selected_tta),
+            }
+            if args.calibrate_temperature:
+                save_kwargs["temperatures"] = np.asarray(
+                    [float(s.get("temperature", 1.0)) for s in specs], dtype=np.float32
+                )
+            np.savez_compressed(probs_path, **save_kwargs)
             print(f"Saved blended test probabilities to: {probs_path}")
 
     summary = {
         "run_name": run_name,
         "device": str(device),
         "selected_tta_mode": selected_tta,
+        "calibrate_temperature": bool(args.calibrate_temperature),
         "exclude_val_issues": list(args.exclude_val_issues) if args.exclude_val_issues else [],
         "tta_benchmark_weighted_f1": tta_benchmark,
         "checkpoints": specs,
