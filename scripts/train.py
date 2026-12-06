@@ -172,6 +172,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="imagenet",
     )
     parser.add_argument(
+        "--gamma",
+        type=float,
+        default=None,
+        help=(
+            "Optional luminance-preserving gamma stretch exponent (> 0, off by default; "
+            "avoid aggressive values — keep mild e.g. 0.75-0.90 or 1.10-1.25)."
+        ),
+    )
+    parser.add_argument(
         "--exclude-issues",
         type=str,
         nargs="*",
@@ -448,6 +457,7 @@ def train_fold(
         pseudo_weight=args.pseudo_weight,
         pseudo_confidence_weighting=args.pseudo_confidence_weighting,
         normalization=args.normalization,
+        gamma=args.gamma,
         num_classes=args.num_classes,
         num_workers=args.num_workers,
         val_return_id=True,
@@ -528,6 +538,7 @@ def train_fold(
             "freeze_batch_norm": (not args.no_freeze_bn) if is_ft else False,
             "image_size": args.image_size,
             "normalization": args.normalization,
+            "gamma": split_info["gamma"],
             "mean": list(split_info["mean"]),
             "std": list(split_info["std"]),
             "exclude_issues": split_info["exclude_issues"],
@@ -622,6 +633,7 @@ def train_fold(
         "freeze_batch_norm": (not args.no_freeze_bn) if best_mode == "fine_tuning" else False,
         "image_size": args.image_size,
         "normalization": args.normalization,
+        "gamma": split_info["gamma"],
         "mean": list(split_info["mean"]),
         "std": list(split_info["std"]),
         "exclude_issues": split_info["exclude_issues"],
