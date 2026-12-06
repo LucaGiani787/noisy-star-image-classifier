@@ -10,6 +10,7 @@ import copy
 import hashlib
 import io
 import json
+import math
 import os
 import random
 import re
@@ -2026,27 +2027,121 @@ def _unpack_inference_batch(
     raise ValueError(f"Unsupported batch tuple length: {len(batch)}.")
 
 
-def predict_proba(
+def predict_logits(
     model: nn.Module,
     loader: DataLoader,
     device: torch.device,
     tta_mode: str = "none",
     max_batches: int | None = None,
 ) -> dict[str, np.ndarray | list[str] | None]:
-    """Run inference (with optional deterministic TTA) on labeled or unlabeled loaders.
+    """Run inference collecting raw class logits (averaged across optional TTA views).
 
-    Returns a dictionary containing:
-      - ``'probs'``: ``(N, C)`` float32 class probabilities.
-      - ``'preds'``: ``(N,)`` int64 argmax class predictions.
-      - ``'labels'``: ``(N,)`` int64 ground-truth labels (or ``None`` if unlabeled).
-      - ``'ids'``: ``list[str]`` sample IDs (or ``None`` if loader does not yield IDs).
+    Args:
+        model: Trained PyTorch classifier emitting raw class logits.
+        loader: Labeled or unlabeled ``DataLoader``.
+        device: Active PyTorch compute device.
+        tta_mode: Deterministic TTA symmetry mode forwarded to ``get_tta_views()``.
+        max_batches: Optional batch cap for fast smoke tests.
+
+    Returns:
+        Dictionary containing ``'logits'`` (``(N, C)`` float32), ``'probs'``
+        (``(N, C)`` float32 at ``T = 1.0``), ``'preds'`` (``(N,)`` int64),
+        ``'labels'`` (``(N,)`` int64 or ``None``), and ``'ids'`` (``list[str]`` or ``None``).
+
+    Raises:
+        ValueError: If ``loader`` yields zero samples or ``model`` returns non-2D outputs.
     """
     from noisy_star_image_classifier.dataset import get_tta_views
 
     model.eval()
     use_amp = device.type == "cuda"
     non_blocking = use_amp
+
+    all_logits: list[torch.Tensor] = []
+    all_labels: list[torch.Tensor] = []
+    all_ids: list[str] = []
+
+    with torch.inference_mode(), torch.autocast(device_type=device.type, enabled=use_amp):
+        for batch_idx, batch in enumerate(loader):
+            if max_batches is not None and batch_idx >= max_batches:
+                break
+            x, y, ids = _unpack_inference_batch(batch)
+            x = x.to(device, non_blocking=non_blocking)
+
+            views = get_tta_views(x, mode=tta_mode)
+            view_logits = [model(view).float() for view in views]
+            mean_logits = torch.stack(view_logits, dim=0).mean(dim=0)
+            all_logits.append(mean_logits.cpu())
+            if y is not None:
+                all_labels.append(y.cpu())
+            if ids is not None:
+                all_ids.extend(ids)
+
+    if not all_logits:
+        raise ValueError("Inference DataLoader yielded 0 samples.")
+
+    logits_t = torch.cat(all_logits, dim=0)
+    if logits_t.ndim != 2:
+        raise ValueError(f"Expected 2D logits tensor (N, C); got shape {tuple(logits_t.shape)}.")
+    probs_t = torch.softmax(logits_t, dim=1)
+    logits_np = logits_t.numpy().astype(np.float32, copy=False)
+    probs_np = probs_t.numpy().astype(np.float32, copy=False)
+    preds_np = probs_np.argmax(axis=1).astype(np.int64, copy=False)
+    labels_np = torch.cat(all_labels, dim=0).numpy().astype(np.int64, copy=False) if all_labels else None
+    return {
+        "logits": logits_np,
+        "probs": probs_np,
+        "preds": preds_np,
+        "labels": labels_np,
+        "ids": all_ids if all_ids else None,
+    }
+
+
+def predict_proba(
+    model: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    tta_mode: str = "none",
+    max_batches: int | None = None,
+    temperature: float = 1.0,
+) -> dict[str, np.ndarray | list[str] | None]:
+    """Run inference (with optional deterministic TTA and temperature scaling) on a DataLoader.
+
+    Returns a dictionary containing:
+      - ``'probs'``: ``(N, C)`` float32 class probabilities.
+      - ``'preds'``: ``(N,)`` int64 argmax class predictions.
+      - ``'labels'``: ``(N,)`` int64 ground-truth labels (or ``None`` if unlabeled).
+      - ``'ids'``: ``list[str]`` sample IDs (or ``None`` if loader does not yield IDs).
+
+    Args:
+        model: Trained PyTorch classifier or ``Ensemble``.
+        loader: Labeled or unlabeled ``DataLoader``.
+        device: Active PyTorch compute device.
+        tta_mode: Deterministic TTA symmetry mode forwarded to ``get_tta_views()``.
+        max_batches: Optional batch cap for smoke tests.
+        temperature: Positive softmax temperature divisor (default ``1.0``).
+
+    Returns:
+        Dictionary of ``probs``, ``preds``, ``labels``, and ``ids``.
+
+    Raises:
+        ValueError: If ``temperature`` is invalid, non-1.0 temperature is passed
+            to a probability-only ensemble, or ``loader`` yields zero samples.
+    """
+    from noisy_star_image_classifier.dataset import get_tta_views
+
+    temp_val = float(temperature)
+    if not np.isfinite(temp_val) or temp_val <= 0.0:
+        raise ValueError(f"temperature must be finite and > 0.0; got {temperature!r}.")
+
+    model.eval()
+    use_amp = device.type == "cuda"
+    non_blocking = use_amp
     has_proba_method = callable(getattr(model, "predict_proba", None))
+    if has_proba_method and temp_val != 1.0:
+        raise ValueError(
+            "Non-unit temperature scaling in predict_proba() requires a logit-emitting model."
+        )
 
     all_probs: list[torch.Tensor] = []
     all_labels: list[torch.Tensor] = []
@@ -2065,7 +2160,8 @@ def predict_proba(
                 if has_proba_method:
                     probs_v = model.predict_proba(view).float()
                 else:
-                    probs_v = torch.softmax(model(view).float(), dim=1)
+                    logits_v = model(view).float()
+                    probs_v = torch.softmax(logits_v / temp_val, dim=1)
                 view_probs.append(probs_v)
 
             mean_probs = torch.stack(view_probs, dim=0).mean(dim=0)
@@ -3475,6 +3571,11 @@ def load_test_probabilities(path: Path | str) -> dict:
         checkpoints = [str(item) for item in data["checkpoints"].tolist()] if "checkpoints" in data else []
         weights = [float(item) for item in data["weights"].tolist()] if "weights" in data else []
         tta_mode = str(data["tta_mode"].item()) if "tta_mode" in data else None
+        temperatures = (
+            [float(item) for item in data["temperatures"].tolist()]
+            if "temperatures" in data
+            else None
+        )
 
     if probs.ndim != 2 or probs.shape[0] == 0 or probs.shape[1] < 2:
         raise ValueError(
@@ -3495,6 +3596,7 @@ def load_test_probabilities(path: Path | str) -> dict:
         "checkpoints": checkpoints,
         "weights": weights,
         "tta_mode": tta_mode,
+        "temperatures": temperatures,
         "path": str(npz_path),
     }
 
@@ -3835,3 +3937,301 @@ def next_version_name(
     ]
     next_idx = max(versions) + 1 if versions else start
     return f"{prefix}{next_idx}"
+
+
+def apply_temperature(
+    logits: np.ndarray | torch.Tensor,
+    temperature: float,
+) -> np.ndarray:
+    """Convert raw logits into temperature-scaled softmax probabilities.
+
+    Args:
+        logits: 2D array or tensor of raw class logits with shape ``(N, C)``.
+        temperature: Strictly positive finite temperature divisor ``T > 0``.
+
+    Returns:
+        Float32 probability array of shape ``(N, C)`` with rows summing to ``1.0``.
+
+    Raises:
+        ValueError: If ``temperature`` is invalid or ``logits`` is non-2D/non-finite.
+    """
+    temp_val = float(temperature)
+    if not np.isfinite(temp_val) or temp_val <= 0.0:
+        raise ValueError(f"temperature must be finite and > 0.0; got {temperature!r}.")
+    arr = (
+        logits.detach().cpu().numpy()
+        if isinstance(logits, torch.Tensor)
+        else np.asarray(logits)
+    ).astype(np.float64, copy=False)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] < 2:
+        raise ValueError(f"Expected 2D logits array (N >= 1, C >= 2); got shape {arr.shape}.")
+    if not np.isfinite(arr).all():
+        raise ValueError("Logits passed to apply_temperature() contain NaN or infinite values.")
+
+    scaled = arr / temp_val
+    shifted = scaled - scaled.max(axis=1, keepdims=True)
+    exp_vals = np.exp(shifted)
+    probs = exp_vals / exp_vals.sum(axis=1, keepdims=True)
+    return probs.astype(np.float32, copy=False)
+
+
+def compute_ece(
+    probs: np.ndarray | torch.Tensor,
+    labels: Sequence[int] | np.ndarray | torch.Tensor,
+    n_bins: int = 15,
+) -> float:
+    """Compute top-1 Expected Calibration Error (ECE) over equal-width confidence bins.
+
+    Args:
+        probs: 2D probability array/tensor of shape ``(N, C)``.
+        labels: 1D ground-truth integer class labels of length ``N``.
+        n_bins: Number of uniform confidence bins in ``[0, 1]`` (default ``15``).
+
+    Returns:
+        Scalar Expected Calibration Error in ``[0.0, 1.0]``.
+
+    Raises:
+        ValueError: If inputs have mismatched lengths, invalid shapes, non-finite values,
+            or ``n_bins < 1``.
+    """
+    if n_bins < 1:
+        raise ValueError(f"n_bins must be >= 1; got {n_bins}.")
+    prob_arr = (
+        probs.detach().cpu().numpy()
+        if isinstance(probs, torch.Tensor)
+        else np.asarray(probs)
+    ).astype(np.float64, copy=False)
+    y_true = (
+        labels.detach().cpu().numpy()
+        if isinstance(labels, torch.Tensor)
+        else np.asarray(labels)
+    ).astype(np.int64, copy=False)
+    if prob_arr.ndim != 2 or prob_arr.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2D probabilities (N, C); got {prob_arr.shape}.")
+    if y_true.ndim != 1 or len(y_true) != prob_arr.shape[0]:
+        raise ValueError(
+            f"Label length ({len(y_true)}) must match probability rows ({prob_arr.shape[0]})."
+        )
+    if not np.isfinite(prob_arr).all():
+        raise ValueError("Probabilities passed to compute_ece() contain non-finite values.")
+
+    confidences = prob_arr.max(axis=1)
+    predictions = prob_arr.argmax(axis=1)
+    correct = (predictions == y_true).astype(np.float64)
+
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n_total = float(len(y_true))
+    for bin_idx in range(n_bins):
+        lo, hi = edges[bin_idx], edges[bin_idx + 1]
+        in_bin = (confidences >= lo) & (confidences <= hi) if bin_idx == 0 else (confidences > lo) & (confidences <= hi)
+        count = int(in_bin.sum())
+        if count > 0:
+            acc_bin = float(correct[in_bin].mean())
+            conf_bin = float(confidences[in_bin].mean())
+            ece += (count / n_total) * abs(acc_bin - conf_bin)
+    return float(ece)
+
+
+def fit_temperature(
+    logits: np.ndarray | torch.Tensor,
+    labels: Sequence[int] | np.ndarray | torch.Tensor,
+    init_temperature: float = 1.0,
+    max_iter: int = 100,
+    lr: float = 0.1,
+    min_temp: float = 0.05,
+    max_temp: float = 20.0,
+    n_bins: int = 15,
+) -> tuple[float, dict]:
+    """Fit a single post-hoc temperature scalar minimizing validation cross-entropy (NLL).
+
+    Optimizes ``log_temp`` with L-BFGS strictly on held-out validation logits so
+    single-model argmax predictions remain invariant while probabilities become
+    better calibrated for ensembling and pseudo-label confidence thresholding.
+
+    Args:
+        logits: 2D array or tensor of raw validation logits with shape ``(N, C)``.
+        labels: 1D ground-truth integer validation class labels of length ``N``.
+        init_temperature: Initial positive temperature guess (default ``1.0``).
+        max_iter: Maximum L-BFGS iterations.
+        lr: L-BFGS step size.
+        min_temp: Lower bound clamped on the learned temperature.
+        max_temp: Upper bound clamped on the learned temperature.
+        n_bins: Number of bins used to compute pre/post ECE diagnostics.
+
+    Returns:
+        Tuple ``(optimal_temperature, calibration_summary)`` where
+        ``calibration_summary`` reports ``temperature``, ``nll_before``,
+        ``nll_after``, ``nll_delta``, ``ece_before``, ``ece_after``,
+        ``ece_delta``, and ``n_samples``.
+
+    Raises:
+        ValueError: If logits/labels are malformed or bounds are invalid.
+    """
+    if not (np.isfinite(min_temp) and np.isfinite(max_temp) and 0.0 < min_temp < max_temp):
+        raise ValueError(f"Expected 0 < min_temp < max_temp; got ({min_temp}, {max_temp}).")
+    if not np.isfinite(init_temperature) or init_temperature <= 0.0:
+        raise ValueError(f"init_temperature must be finite and > 0.0; got {init_temperature!r}.")
+
+    logits_np = (
+        logits.detach().cpu().numpy()
+        if isinstance(logits, torch.Tensor)
+        else np.asarray(logits)
+    ).astype(np.float64, copy=False)
+    labels_np = (
+        labels.detach().cpu().numpy()
+        if isinstance(labels, torch.Tensor)
+        else np.asarray(labels)
+    ).astype(np.int64, copy=False)
+
+    if logits_np.ndim != 2 or logits_np.shape[0] == 0 or logits_np.shape[1] < 2:
+        raise ValueError(f"Expected 2D logits (N >= 1, C >= 2); got {logits_np.shape}.")
+    if labels_np.ndim != 1 or len(labels_np) != logits_np.shape[0]:
+        raise ValueError(
+            f"Label length ({len(labels_np)}) must match logits rows ({logits_np.shape[0]})."
+        )
+    if not np.isfinite(logits_np).all():
+        raise ValueError("Logits passed to fit_temperature() contain NaN or infinite values.")
+
+    logits_t = torch.from_numpy(logits_np)
+    labels_t = torch.from_numpy(labels_np)
+    nll_before = float(F.cross_entropy(logits_t, labels_t).item())
+    probs_before = apply_temperature(logits_np, 1.0)
+    ece_before = compute_ece(probs_before, labels_np, n_bins=n_bins)
+
+    clamped_init = float(np.clip(init_temperature, min_temp, max_temp))
+    log_temp = nn.Parameter(torch.tensor([math.log(clamped_init)], dtype=torch.float64))
+    log_min, log_max = math.log(min_temp), math.log(max_temp)
+    optimizer = torch.optim.LBFGS(
+        [log_temp],
+        lr=float(lr),
+        max_iter=int(max_iter),
+        line_search_fn="strong_wolfe",
+    )
+
+    def _closure() -> torch.Tensor:
+        """Evaluate and differentiate cross-entropy loss at the current log-temperature.
+
+        Returns:
+            Scalar cross-entropy loss tensor for the L-BFGS line search.
+        """
+        optimizer.zero_grad()
+        temp = torch.exp(log_temp.clamp(min=log_min, max=log_max))
+        loss = F.cross_entropy(logits_t / temp, labels_t)
+        loss.backward()
+        return loss
+
+    optimizer.step(_closure)
+
+    cand_temp = float(torch.exp(log_temp.detach().clamp(min=log_min, max=log_max)).item())
+    cand_nll = float(F.cross_entropy(logits_t / cand_temp, labels_t).item())
+
+    # Guarantee post-hoc scaling never degrades validation NLL
+    if not np.isfinite(cand_nll) or cand_nll > nll_before + 1e-12:
+        opt_temp = 1.0
+        nll_after = nll_before
+        probs_after = probs_before
+        ece_after = ece_before
+    else:
+        opt_temp = cand_temp
+        nll_after = cand_nll
+        probs_after = apply_temperature(logits_np, opt_temp)
+        ece_after = compute_ece(probs_after, labels_np, n_bins=n_bins)
+
+    summary = {
+        "temperature": round(opt_temp, 6),
+        "nll_before": round(nll_before, 6),
+        "nll_after": round(nll_after, 6),
+        "nll_delta": round(nll_after - nll_before, 6),
+        "ece_before": round(ece_before, 6),
+        "ece_after": round(ece_after, 6),
+        "ece_delta": round(ece_after - ece_before, 6),
+        "n_samples": int(len(labels_np)),
+    }
+    return opt_temp, summary
+
+
+def plot_reliability_diagram(
+    probs_before: np.ndarray | torch.Tensor,
+    labels: Sequence[int] | np.ndarray | torch.Tensor,
+    probs_after: np.ndarray | torch.Tensor | None = None,
+    temperature: float | None = None,
+    n_bins: int = 15,
+    title: str | None = None,
+    save_path: Path | str | None = None,
+    show: bool = True,
+) -> None:
+    """Plot a calibration reliability diagram comparing confidence against empirical accuracy.
+
+    Renders one panel when ``probs_after`` is omitted or side-by-side Before vs. After
+    panels when post-hoc calibrated probabilities are supplied, annotating ECE on each.
+
+    Args:
+        probs_before: 2D uncalibrated probability matrix of shape ``(N, C)``.
+        labels: 1D ground-truth integer labels of length ``N``.
+        probs_after: Optional 2D calibrated probability matrix of shape ``(N, C)``.
+        temperature: Optional temperature value displayed in the calibrated panel title.
+        n_bins: Number of uniform confidence bins in ``[0, 1]``.
+        title: Optional figure super-title.
+        save_path: Optional file path where the rendered PNG is saved.
+        show: If True, display via ``plt.show()``; otherwise close quietly.
+
+    Returns:
+        None.
+    """
+    y_true = np.asarray(labels, dtype=np.int64)
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    width = 1.0 / n_bins
+
+    panels: list[tuple[str, np.ndarray]] = [("Uncalibrated (T=1.00)", np.asarray(probs_before, dtype=np.float64))]
+    if probs_after is not None:
+        t_label = f"Calibrated (T={temperature:.3f})" if temperature is not None else "Calibrated"
+        panels.append((t_label, np.asarray(probs_after, dtype=np.float64)))
+
+    fig, axes = plt.subplots(1, len(panels), figsize=(6.0 * len(panels), 4.8), squeeze=False)
+    for ax, (panel_title, p_arr) in zip(axes[0], panels):
+        confs = p_arr.max(axis=1)
+        preds = p_arr.argmax(axis=1)
+        correct = (preds == y_true).astype(np.float64)
+        bin_accs = np.zeros(n_bins, dtype=np.float64)
+        bin_counts = np.zeros(n_bins, dtype=np.int64)
+        for idx in range(n_bins):
+            lo, hi = edges[idx], edges[idx + 1]
+            mask = (confs >= lo) & (confs <= hi) if idx == 0 else (confs > lo) & (confs <= hi)
+            bin_counts[idx] = int(mask.sum())
+            if bin_counts[idx] > 0:
+                bin_accs[idx] = float(correct[mask].mean())
+
+        ece = compute_ece(p_arr, y_true, n_bins=n_bins)
+        ax.plot([0.0, 1.0], [0.0, 1.0], linestyle="--", color="gray", linewidth=1.5, label="Perfect calibration")
+        non_empty = bin_counts > 0
+        ax.bar(
+            centers[non_empty],
+            bin_accs[non_empty],
+            width=width * 0.88,
+            color=PALETTE[0],
+            alpha=0.82,
+            edgecolor="white",
+            label="Observed accuracy",
+        )
+        ax.set(
+            title=f"{panel_title}\nECE = {ece:.4f}",
+            xlabel="Mean Predicted Confidence",
+            ylabel="Empirical Accuracy",
+            xlim=(0.0, 1.0),
+            ylim=(0.0, 1.02),
+        )
+        ax.legend(loc="upper left", frameon=True)
+
+    if title:
+        fig.suptitle(title, fontsize=13, y=1.02)
+    plt.tight_layout()
+    if save_path is not None:
+        out_path = Path(save_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
