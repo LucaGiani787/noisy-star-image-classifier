@@ -30,3 +30,30 @@ jobs:
 
       - name: Run static syntax, PEP 257, notebook, and metadata checks
         run: python -W error::UserWarning scripts/check_repo_quality.py
+
+  unit-tests:
+    name: Synthetic Unit & Smoke Tests (CPU)
+    needs: static-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.13
+        run: uv python install 3.13
+
+      - name: Install lightweight CPU-only dependencies
+        run: |
+          uv venv --python 3.13
+          uv pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          uv pip install matplotlib numpy pandas pillow scikit-learn pytest
+          uv pip install --no-deps -e .
+
+      - name: Run synthetic unit and CLI smoke tests
+        run: uv run --no-sync pytest -v
