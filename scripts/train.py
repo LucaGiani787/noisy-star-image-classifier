@@ -222,6 +222,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--log-polar",
+        action="store_true",
+        help="Transform input images into centered (angle, log-radius) log-polar coordinates to linearize spiral arms.",
+    )
+    parser.add_argument(
         "--exclude-issues",
         type=str,
         nargs="*",
@@ -472,6 +477,7 @@ def _build_checkpoint_config(
         "image_size": int(args.image_size),
         "normalization": args.normalization,
         "gamma": split_info["gamma"],
+        "log_polar": bool(split_info["log_polar"]),
         "mean": list(split_info["mean"]),
         "std": list(split_info["std"]),
         "exclude_issues": split_info["exclude_issues"],
@@ -573,6 +579,7 @@ def train_fold(
         pseudo_confidence_weighting=args.pseudo_confidence_weighting,
         normalization=args.normalization,
         gamma=args.gamma,
+        log_polar=args.log_polar,
         num_classes=args.num_classes,
         num_workers=args.num_workers,
         val_return_id=True,
@@ -713,6 +720,7 @@ def train_fold(
         device=device,
         tta_mode=args.tta_mode,
         max_batches=args.max_batches,
+        log_polar=bool(split_info["log_polar"]),
     )
     assert oof_out["labels"] is not None and oof_out["ids"] is not None
     oof_metrics = compute_classification_metrics(oof_out["labels"], oof_out["preds"])

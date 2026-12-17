@@ -7,6 +7,7 @@ strictly fit any dataset-specific normalization on training folds only.
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -14,6 +15,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
@@ -442,32 +444,34 @@ def compute_fold_rgb_stats(
     train_df: pd.DataFrame,
     data_dir: Path | None = None,
     gamma: float | None = None,
+    log_polar: bool = False,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     """Compute exact per-channel RGB mean and std strictly over ``train_df``.
 
-    When ``gamma`` is ``None`` or ``1.0``, merges ``train_df`` IDs against
-    ``image_stats.csv`` and pools channel moments via the law of total variance
-    without touching validation samples. When a non-unit ``gamma`` is provided,
-    applies the exact luminance-preserving gamma stretch to each image in
-    ``train_df`` and computes exact pooled channel moments over the stretched
-    training images.
+    When ``gamma`` is ``None`` or ``1.0`` and ``log_polar=False``, merges ``train_df``
+    IDs against ``image_stats.csv`` and pools channel moments via the law of total
+    variance without touching validation samples. When a non-unit ``gamma`` or
+    ``log_polar=True`` is active, applies the exact stretch and/or log-polar transform
+    to each image in ``train_df`` and computes exact pooled channel moments.
 
     Args:
         metadata_dir: Directory containing ``image_stats.csv``.
         train_df: Training-fold DataFrame containing an ``'id'`` column.
-        data_dir: Optional root image directory required when ``gamma`` is set
-            to a non-unit value so stretched training-fold stats can be computed.
+        data_dir: Optional root image directory required when ``gamma`` is non-unit
+            or ``log_polar=True`` so transformed training-fold stats can be computed.
         gamma: Optional positive luminance-preserving gamma exponent.
+        log_polar: If True, compute RGB statistics after applying ``LogPolarTransform``.
 
     Returns:
         Tuple ``(mean_rgb, std_rgb)`` of 3-float tuples in ``[0, 1]`` scale.
 
     Raises:
         ValueError: If ``gamma`` is invalid, ``train_df`` is empty, or ``data_dir``
-            is missing when computing stretched training-fold RGB statistics.
+            is missing when computing transformed training-fold RGB statistics.
     """
     gamma_val = _validate_gamma(gamma)
-    if gamma_val is None or gamma_val == 1.0:
+    use_gamma = gamma_val is not None and gamma_val != 1.0
+    if not use_gamma and not log_polar:
         stats_df = pd.read_csv(Path(metadata_dir) / "image_stats.csv", dtype={"id": str})
         fold_stats = train_df[["id"]].merge(stats_df, on="id", how="left", validate="one_to_one")
 
@@ -483,7 +487,9 @@ def compute_fold_rgb_stats(
         )
 
     if data_dir is None:
-        raise ValueError("`data_dir` is required to compute fold RGB stats when `gamma` is active.")
+        raise ValueError(
+            "`data_dir` is required to compute fold RGB stats when `gamma` or `log_polar` is active."
+        )
     if train_df.empty:
         raise ValueError("Cannot compute fold RGB statistics on an empty `train_df`.")
 
@@ -493,7 +499,8 @@ def compute_fold_rgb_stats(
     else:
         paths = [image_path(root, "train", str(img_id)) for img_id in train_df["id"].tolist()]
 
-    stretch = GammaStretch(gamma=gamma_val)
+    stretch = GammaStretch(gamma=gamma_val) if use_gamma and gamma_val is not None else None
+    lp_tf = LogPolarTransform() if log_polar else None
     channel_sum = np.zeros(3, dtype=np.float64)
     channel_sq_sum = np.zeros(3, dtype=np.float64)
     total_pixels = 0
@@ -502,8 +509,12 @@ def compute_fold_rgb_stats(
         with Image.open(path) as im:
             arr = np.asarray(im.convert("RGB"), dtype=np.uint8).copy()
         tensor = torch.from_numpy(arr).permute(2, 0, 1).float().div_(255.0)
-        stretched = stretch(tensor).numpy().astype(np.float64, copy=False)
-        flat = stretched.reshape(3, -1)
+        if stretch is not None:
+            tensor = stretch(tensor)
+        if lp_tf is not None:
+            tensor = lp_tf(tensor)
+        transformed = tensor.numpy().astype(np.float64, copy=False)
+        flat = transformed.reshape(3, -1)
         channel_sum += flat.sum(axis=1)
         channel_sq_sum += np.square(flat).sum(axis=1)
         total_pixels += flat.shape[1]
@@ -523,21 +534,24 @@ def get_normalization_stats(
     train_df: pd.DataFrame | None = None,
     data_dir: Path | None = None,
     gamma: float | None = None,
+    log_polar: bool = False,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     """Return ``(mean, std)`` RGB normalization stats for ``'imagenet'`` or fold-specific ``'dataset'``.
 
     Use ``'imagenet'`` by default for pretrained backbones, or ``'dataset'`` to ablate
     fold-specific astronomical RGB statistics when fine-tuning or training from scratch.
-    When ``normalization='dataset'`` is combined with a non-unit ``gamma``, statistics
-    are computed strictly over the gamma-stretched ``train_df`` images.
+    When ``normalization='dataset'`` is combined with a non-unit ``gamma`` or
+    ``log_polar=True``, statistics are computed strictly over the transformed
+    ``train_df`` images.
 
     Args:
         normalization: Normalization mode (``'imagenet'`` or ``'dataset'``).
         metadata_dir: Directory containing ``image_stats.csv`` (required for ``'dataset'``).
         train_df: Gold training-fold DataFrame (required for ``'dataset'``).
         data_dir: Optional root image directory used when ``normalization='dataset'``
-            and ``gamma`` is set to a non-unit value.
+            and ``gamma`` or ``log_polar`` is active.
         gamma: Optional positive luminance-preserving gamma exponent.
+        log_polar: If True, compute dataset stats after ``LogPolarTransform``.
 
     Returns:
         Tuple ``(mean_rgb, std_rgb)`` of 3-float tuples in ``[0, 1]`` scale.
@@ -559,6 +573,7 @@ def get_normalization_stats(
             train_df=train_df,
             data_dir=data_dir,
             gamma=gamma_val,
+            log_polar=log_polar,
         )
     raise ValueError(
         f"Unknown normalization {normalization!r}. Valid choices: {sorted(VALID_NORMALIZATIONS)}."
@@ -757,17 +772,161 @@ class GammaStretch(nn.Module):
         return tv_tensors.wrap(out, like=x) if is_tv_image else out
 
 
+class LogPolarTransform(nn.Module):
+    """Map centered Cartesian RGB tensors into ``(angle, log-radius)`` log-polar space.
+
+    Converts logarithmic spiral galaxy arms into straight diagonal lines by mapping
+    rows uniformly to azimuth ``theta in [0, 2*pi)`` (periodic, half-open so cyclic
+    row shifts correspond exactly to image rotations) and columns linearly in
+    ``log(r)`` across ``[min_radius, max_radius]`` (defaulting to the inscribed disk
+    radius ``0.5 * (min(H, W) - 1)`` to avoid out-of-bounds corner wedges).
+    Implemented in pure PyTorch via ``F.grid_sample`` and pickle-safe for ``DataLoader``
+    worker processes.
+    """
+
+    def __init__(self, min_radius: float = 1.0, max_radius: float | None = None) -> None:
+        """Initialize the centered log-polar warping transform.
+
+        Args:
+            min_radius: Positive inner radius in pixels (default ``1.0``).
+            max_radius: Optional positive outer radius in pixels; defaults to the
+                inscribed disk radius ``0.5 * (min(H, W) - 1)`` for each input size.
+
+        Raises:
+            ValueError: If ``min_radius`` or ``max_radius`` is non-finite, ``<= 0``,
+                or ``max_radius <= min_radius``.
+        """
+        super().__init__()
+        r_min = float(min_radius)
+        if not math.isfinite(r_min) or r_min <= 0.0:
+            raise ValueError(f"min_radius must be finite and > 0.0; got {min_radius!r}.")
+        r_max: float | None = None
+        if max_radius is not None:
+            r_max = float(max_radius)
+            if not math.isfinite(r_max) or r_max <= r_min:
+                raise ValueError(
+                    f"max_radius must be finite and > min_radius ({r_min}); got {max_radius!r}."
+                )
+        self.min_radius = r_min
+        self.max_radius = r_max
+        self._grid_cache: dict[tuple[int, int, torch.dtype, torch.device], torch.Tensor] = {}
+
+    def __getstate__(self) -> dict:
+        """Exclude cached sampling grids when pickling across DataLoader workers.
+
+        Returns:
+            Instance state dictionary with an empty ``_grid_cache``.
+        """
+        state = dict(self.__dict__)
+        state["_grid_cache"] = {}
+        return state
+
+    def _get_grid(
+        self,
+        height: int,
+        width: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Build or retrieve the normalized ``(1, H, W, 2)`` sampling grid.
+
+        Args:
+            height: Input/output spatial height ``H`` (angular bins).
+            width: Input/output spatial width ``W`` (log-radial bins).
+            dtype: Floating-point tensor dtype.
+            device: Target tensor device.
+
+        Returns:
+            Sampling grid tensor of shape ``(1, H, W, 2)`` in ``[-1, 1]`` for
+            ``F.grid_sample(..., align_corners=True)``.
+        """
+        key = (height, width, dtype, device)
+        cached = self._grid_cache.get(key)
+        if cached is not None:
+            return cached
+
+        r_max = self.max_radius if self.max_radius is not None else 0.5 * float(min(height, width) - 1)
+        if r_max <= self.min_radius:
+            raise ValueError(
+                f"Effective max_radius ({r_max}) must exceed min_radius ({self.min_radius}) "
+                f"for spatial size ({height}, {width})."
+            )
+
+        # Half-open theta in [0, 2*pi) ensures exact cyclic rotation equivariance under torch.roll
+        theta = torch.arange(height, dtype=torch.float32, device=device) * (2.0 * math.pi / float(height))
+        log_r = torch.linspace(
+            math.log(self.min_radius),
+            math.log(r_max),
+            steps=width,
+            dtype=torch.float32,
+            device=device,
+        )
+        radius = torch.exp(log_r)
+
+        # Grid shape (H, W): row -> angle theta, col -> log-radius
+        cos_t = torch.cos(theta).unsqueeze(1)
+        sin_t = torch.sin(theta).unsqueeze(1)
+        r_row = radius.unsqueeze(0)
+
+        half_w = max(0.5 * float(width - 1), 1.0)
+        half_h = max(0.5 * float(height - 1), 1.0)
+        grid_x = (r_row * cos_t) / half_w
+        grid_y = (r_row * sin_t) / half_h
+        grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(0).to(dtype=dtype)
+        self._grid_cache[key] = grid
+        return grid
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Warp a Cartesian float image tensor into centered log-polar coordinates.
+
+        Args:
+            x: Float tensor of shape ``(C, H, W)`` or ``(B, C, H, W)``.
+
+        Returns:
+            Log-polar warped tensor with the same shape, dtype, and wrapper type as ``x``.
+
+        Raises:
+            ValueError: If ``x`` is not 3D or 4D.
+        """
+        is_tv_image = isinstance(x, tv_tensors.Image)
+        tensor = x.as_subclass(torch.Tensor) if is_tv_image else x
+        if tensor.ndim == 3:
+            x_4d = tensor.unsqueeze(0)
+            squeeze_batch = True
+        elif tensor.ndim == 4:
+            x_4d = tensor
+            squeeze_batch = False
+        else:
+            raise ValueError(f"LogPolarTransform expects a 3D or 4D tensor; got shape {tuple(tensor.shape)}.")
+
+        batch_size, _, height, width = x_4d.shape
+        grid = self._get_grid(height, width, dtype=x_4d.dtype, device=x_4d.device)
+        if batch_size > 1:
+            grid = grid.expand(batch_size, -1, -1, -1)
+
+        warped = F.grid_sample(
+            x_4d,
+            grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=True,
+        )
+        out = warped.squeeze(0) if squeeze_batch else warped
+        return tv_tensors.wrap(out, like=x) if is_tv_image else out
+
+
 def get_eval_transforms(
     image_size: int = 256,
     mean: Sequence[float] = IMAGENET_MEAN,
     std: Sequence[float] = IMAGENET_STD,
     gamma: float | None = None,
+    log_polar: bool = False,
 ) -> transforms.Compose:
     """Build deterministic preprocessing for validation and test inference.
 
     Converts a PIL image into a ``[0, 1]`` float32 CHW tensor (resizing only
     when ``image_size != 256``), optionally applies luminance-preserving gamma
-    stretching, and applies per-channel normalization.
+    stretching and/or centered log-polar warping, and applies per-channel normalization.
 
     Args:
         image_size: Target square spatial resolution in pixels.
@@ -775,6 +934,7 @@ def get_eval_transforms(
         std: Per-channel RGB normalization standard deviation.
         gamma: Optional positive luminance-preserving power-law stretch exponent
             applied in ``[0, 1]`` space prior to normalization (``None`` disables).
+        log_polar: If True, apply centered ``LogPolarTransform`` before normalization.
 
     Returns:
         Composed ``torchvision.transforms.v2`` transform pipeline.
@@ -789,6 +949,8 @@ def get_eval_transforms(
     ops.append(transforms.ToDtype(torch.float32, scale=True))
     if gamma_val is not None and gamma_val != 1.0:
         ops.append(GammaStretch(gamma=gamma_val))
+    if log_polar:
+        ops.append(LogPolarTransform())
     ops.append(transforms.Normalize(mean=list(mean), std=list(std)))
     return transforms.Compose(ops)
 
@@ -840,12 +1002,13 @@ def get_train_transforms(
     preset: str | Sequence[str] = "geometric",
     normalization: str = "imagenet",
     gamma: float | None = None,
+    log_polar: bool = False,
     *,
     hflip_p: float = 0.5,
     vflip_p: float = 0.5,
     rot90: bool = True,
     degrees: float = 15.0,
-    translate: tuple[float, float] | None = (0.1, 0.1),
+    translate: tuple[float, float] | str | None = "auto",
     scale: tuple[float, float] | None = (0.9, 1.1),
     brightness: float = 0.2,
     contrast: float = 0.2,
@@ -863,7 +1026,9 @@ def get_train_transforms(
     ``'erasing'``, ``'cutouts'``), a shortcut (``'none'``, ``'three_families'``,
     ``'all'``), or any sequence combining family names. When ``gamma`` is set,
     luminance-preserving power-law stretching runs immediately after ``[0, 1]``
-    scaling and prior to augmentations and channel normalization.
+    scaling. When ``log_polar=True``, Cartesian geometric and photometric
+    augmentations run first so rotations, flips, and small translations remain
+    physically valid before warping into ``(angle, log-radius)`` coordinates.
 
     Args:
         image_size: Target square spatial resolution in pixels.
@@ -872,11 +1037,15 @@ def get_train_transforms(
         preset: Augmentation preset shortcut or sequence of atomic family names.
         normalization: Normalization mode (``'imagenet'`` or ``'dataset'``).
         gamma: Optional positive luminance-preserving gamma exponent (``None`` disables).
+        log_polar: If True, apply centered ``LogPolarTransform`` after Cartesian
+            geometric/photometric augmentations and before normalization.
         hflip_p: Horizontal flip probability for ``'geometric'``.
         vflip_p: Vertical flip probability for ``'geometric'``.
         rot90: Whether to apply lossless random 90-degree rotations for ``'geometric'``.
         degrees: Random affine rotation range in degrees.
-        translate: Optional affine translation fraction tuple.
+        translate: Optional affine translation fraction tuple, ``None`` to disable,
+            or ``'auto'`` (default: ``(0.1, 0.1)`` for Cartesian inputs and ``None``
+            when ``log_polar=True`` so galaxies remain strictly centered on the polar origin).
         scale: Optional affine scale range tuple.
         brightness: ColorJitter brightness jitter factor for ``'photometric'``.
         contrast: ColorJitter contrast jitter factor for ``'photometric'``.
@@ -909,6 +1078,13 @@ def get_train_transforms(
     if gamma_val is not None and gamma_val != 1.0:
         ops.append(GammaStretch(gamma=gamma_val))
 
+    if translate == "auto":
+        effective_translate: tuple[float, float] | None = None if log_polar else (0.1, 0.1)
+    elif isinstance(translate, str):
+        raise ValueError(f"Unknown translate option {translate!r}; pass 'auto', None, or a (tx, ty) tuple.")
+    else:
+        effective_translate = translate
+
     # 1. Geometric family (applied on [0, 1] float tensors)
     if "geometric" in families:
         if hflip_p > 0.0:
@@ -917,8 +1093,14 @@ def get_train_transforms(
             ops.append(transforms.RandomVerticalFlip(p=vflip_p))
         if rot90:
             ops.append(RandomRot90())
-        if degrees > 0.0 or translate is not None or scale is not None:
-            ops.append(transforms.RandomAffine(degrees=degrees, translate=translate, scale=scale))
+        if degrees > 0.0 or effective_translate is not None or scale is not None:
+            ops.append(
+                transforms.RandomAffine(
+                    degrees=degrees,
+                    translate=effective_translate,
+                    scale=scale,
+                )
+            )
 
     # 2. Photometric family (applied on [0, 1] float tensors)
     if "photometric" in families and any(v > 0.0 for v in (brightness, contrast, saturation, hue)):
@@ -930,6 +1112,10 @@ def get_train_transforms(
                 hue=hue,
             )
         )
+
+    # 2b. Optional centered log-polar warp (applied AFTER Cartesian geometric/photometric ops)
+    if log_polar:
+        ops.append(LogPolarTransform())
 
     # 3a. Solid random erasing BEFORE Normalize when using ImageNet stats (black sky fill)
     if "erasing" in families and erasing_p > 0.0 and normalization == "imagenet":
@@ -950,13 +1136,26 @@ def get_train_transforms(
     return transforms.Compose(ops)
 
 
-def get_tta_views(images: torch.Tensor, mode: str = "d4") -> list[torch.Tensor]:
+def get_tta_views(
+    images: torch.Tensor,
+    mode: str = "d4",
+    log_polar: bool = False,
+) -> list[torch.Tensor]:
     """Generate deterministic Test-Time Augmentation views for an image tensor.
+
+    For Cartesian inputs (``log_polar=False``), applies horizontal/vertical flips and
+    lossless 90-degree spatial rotations. For log-polar inputs (``log_polar=True``,
+    where rows span ``theta in [0, 2*pi)`` and columns span ``log(r)``), applies the
+    exact corresponding dihedral symmetries without swapping the angle and radial axes:
+    cyclic shifts along ``dim=-2`` by multiples of ``H // 4`` (90-degree rotations) and
+    reflections along ``dim=-2`` (chirality mirror flips).
 
     Args:
         images: Image tensor of shape ``(..., H, W)``.
         mode: Symmetry group preset in ``VALID_TTA_MODES`` (``'none'``,
             ``'mirror'``, ``'flips'``, ``'rot90'``, or full 8-view ``'d4'``).
+        log_polar: If True, apply symmetry-exact log-polar dihedral transformations
+            along the angular axis (``dim=-2``).
 
     Returns:
         List of deterministically transformed tensors matching the shape of ``images``.
@@ -969,6 +1168,33 @@ def get_tta_views(images: torch.Tensor, mode: str = "d4") -> list[torch.Tensor]:
 
     if mode == "none":
         return [images]
+
+    if log_polar:
+        height = images.shape[-2]
+        quarter = height // 4
+        half = height // 2
+        three_quarter = (3 * height) // 4
+        if mode == "mirror":
+            return [images, images.flip(-2)]
+        if mode == "flips":
+            flipped = images.flip(-2)
+            rot180 = torch.roll(images, shifts=half, dims=-2)
+            return [images, flipped, rot180, rot180.flip(-2)]
+        if mode == "rot90":
+            return [
+                images,
+                torch.roll(images, shifts=quarter, dims=-2),
+                torch.roll(images, shifts=half, dims=-2),
+                torch.roll(images, shifts=three_quarter, dims=-2),
+            ]
+        # Full D4 dihedral group in (theta, log r): 4 cyclic 90-deg shifts x {id, theta-flip}
+        flipped = images.flip(-2)
+        return [images, flipped] + [
+            torch.roll(base, shifts=shift, dims=-2)
+            for shift in (quarter, half, three_quarter)
+            for base in (images, flipped)
+        ]
+
     if mode == "mirror":
         return [images, images.flip(-1)]
     if mode == "flips":
@@ -1046,6 +1272,7 @@ def create_fold_dataloaders(
     pseudo_confidence_weighting: bool = False,
     normalization: str = "imagenet",
     gamma: float | None = None,
+    log_polar: bool = False,
     num_classes: int = 10,
     num_workers: int = 0,
     pin_memory: bool | None = None,
@@ -1087,6 +1314,8 @@ def create_fold_dataloaders(
         normalization: Normalization mode (``'imagenet'`` or ``'dataset'``).
         gamma: Optional positive luminance-preserving gamma stretch exponent
             (``None`` disables; keep mild such as ``0.75-0.90`` or ``1.10-1.25``).
+        log_polar: If True, apply centered ``LogPolarTransform`` to map spiral arms
+            into straight lines (``False`` by default).
         num_classes: Total number of target classes.
         num_workers: Number of DataLoader background worker processes.
         pin_memory: Optional CUDA pinned-memory override; defaults to ``torch.cuda.is_available()``.
@@ -1143,6 +1372,7 @@ def create_fold_dataloaders(
         train_df=gold_train_df,
         data_dir=data_dir,
         gamma=gamma_val,
+        log_polar=log_polar,
     )
 
     train_tf = get_train_transforms(
@@ -1152,9 +1382,16 @@ def create_fold_dataloaders(
         preset=augmentation,
         normalization=normalization,
         gamma=gamma_val,
+        log_polar=log_polar,
         **augmentation_kwargs,
     )
-    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std, gamma=gamma_val)
+    eval_tf = get_eval_transforms(
+        image_size=image_size,
+        mean=mean,
+        std=std,
+        gamma=gamma_val,
+        log_polar=log_polar,
+    )
 
     train_ds = StarImageDataset(
         data_dir,
@@ -1218,6 +1455,7 @@ def create_fold_dataloaders(
         "pseudo_confidence_weighting": bool(pseudo_confidence_weighting) if use_sample_weights else False,
         "normalization": normalization,
         "gamma": gamma_val,
+        "log_polar": bool(log_polar),
         "mean": mean,
         "std": std,
         "image_size": image_size,
@@ -1243,6 +1481,7 @@ def create_test_dataloader(
     mean: Sequence[float] = IMAGENET_MEAN,
     std: Sequence[float] = IMAGENET_STD,
     gamma: float | None = None,
+    log_polar: bool = False,
     num_workers: int = 0,
     pin_memory: bool | None = None,
 ) -> DataLoader:
@@ -1256,6 +1495,7 @@ def create_test_dataloader(
         mean: Per-channel RGB normalization mean used during training.
         std: Per-channel RGB normalization std used during training.
         gamma: Optional luminance-preserving gamma exponent matching the trained model.
+        log_polar: If True, apply centered ``LogPolarTransform`` matching a log-polar model.
         num_workers: Number of background worker processes.
         pin_memory: Optional override for CUDA pinned memory; defaults to
             ``torch.cuda.is_available()``.
@@ -1265,7 +1505,13 @@ def create_test_dataloader(
         ``test_index.csv``.
     """
     test_df = load_test_index(metadata_dir, data_dir=data_dir)
-    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std, gamma=gamma)
+    eval_tf = get_eval_transforms(
+        image_size=image_size,
+        mean=mean,
+        std=std,
+        gamma=gamma,
+        log_polar=log_polar,
+    )
     test_ds = StarImageDataset(
         data_dir,
         test_df,

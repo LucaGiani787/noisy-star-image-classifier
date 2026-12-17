@@ -355,6 +355,7 @@ def inspect_checkpoint_specs(
         std = tuple(float(v) for v in cfg.get("std", IMAGENET_STD))
         gamma_raw = cfg.get("gamma")
         gamma = float(gamma_raw) if gamma_raw is not None else None
+        log_polar = bool(cfg.get("log_polar", False))
         pooling = str(cfg.get("pooling") or "gap")
         gem_p_raw = cfg.get("gem_p")
         gem_p = float(gem_p_raw) if gem_p_raw is not None else None
@@ -412,6 +413,7 @@ def inspect_checkpoint_specs(
                 "image_size": int(cfg.get("image_size", 256)),
                 "normalization": str(cfg.get("normalization", "imagenet")),
                 "gamma": gamma,
+                "log_polar": log_polar,
                 "mean": mean,
                 "std": std,
                 "temperature": 1.0,
@@ -433,6 +435,7 @@ def _build_val_loader(
     num_workers: int,
     pin_memory: bool,
     gamma: float | None = None,
+    log_polar: bool = False,
     exclude_val_issues: Sequence[str] | None = None,
 ) -> DataLoader:
     """Build a deterministic validation DataLoader for one CV fold.
@@ -448,6 +451,7 @@ def _build_val_loader(
         num_workers: Number of DataLoader worker processes.
         pin_memory: Whether to enable pinned host memory for CUDA transfers.
         gamma: Optional luminance-preserving gamma exponent stored with the checkpoint.
+        log_polar: If True, apply centered ``LogPolarTransform`` matching the checkpoint.
         exclude_val_issues: Optional quality issue names excluded from validation
             using fold-aligned training thresholds.
 
@@ -460,7 +464,13 @@ def _build_val_loader(
         exclude_issues=None,
         exclude_val_issues=exclude_val_issues,
     )
-    eval_tf = get_eval_transforms(image_size=image_size, mean=mean, std=std, gamma=gamma)
+    eval_tf = get_eval_transforms(
+        image_size=image_size,
+        mean=mean,
+        std=std,
+        gamma=gamma,
+        log_polar=log_polar,
+    )
     val_ds = StarImageDataset(
         data_dir=data_dir,
         df=val_df,
@@ -552,7 +562,13 @@ def evaluate_oof(
         ref_labels: np.ndarray | None = None
 
         for spec in fold_specs:
-            cache_key = (spec["image_size"], spec["mean"], spec["std"], spec["gamma"])
+            cache_key = (
+                spec["image_size"],
+                spec["mean"],
+                spec["std"],
+                spec["gamma"],
+                spec["log_polar"],
+            )
             if cache_key not in loader_cache:
                 loader_cache[cache_key] = _build_val_loader(
                     data_dir=data_dir,
@@ -565,6 +581,7 @@ def evaluate_oof(
                     num_workers=num_workers,
                     pin_memory=pin_memory,
                     gamma=spec["gamma"],
+                    log_polar=spec["log_polar"],
                     exclude_val_issues=exclude_val_issues,
                 )
 
@@ -582,6 +599,7 @@ def evaluate_oof(
                     device=device,
                     tta_mode=tta_mode,
                     max_batches=max_batches,
+                    log_polar=spec["log_polar"],
                 )
             else:
                 out = predict_proba(
@@ -590,6 +608,7 @@ def evaluate_oof(
                     device=device,
                     tta_mode=tta_mode,
                     max_batches=max_batches,
+                    log_polar=spec["log_polar"],
                 )
             del model
             if device.type == "cuda":
@@ -722,7 +741,13 @@ def run_test_inference(
     ref_ids: list[str] | None = None
 
     for idx, spec in enumerate(specs, start=1):
-        cache_key = (spec["image_size"], spec["mean"], spec["std"], spec["gamma"])
+        cache_key = (
+            spec["image_size"],
+            spec["mean"],
+            spec["std"],
+            spec["gamma"],
+            spec["log_polar"],
+        )
         if cache_key not in loader_cache:
             loader_cache[cache_key] = create_test_dataloader(
                 data_dir=data_dir,
@@ -732,13 +757,15 @@ def run_test_inference(
                 mean=spec["mean"],
                 std=spec["std"],
                 gamma=spec["gamma"],
+                log_polar=spec["log_polar"],
                 num_workers=num_workers,
                 pin_memory=pin_memory,
             )
 
         temp = float(spec.get("temperature", 1.0))
+        repr_tag = "log_polar" if spec["log_polar"] else "cartesian"
         print(
-            f"[Test {idx}/{len(specs)}] {spec['backbone']} (fold={spec['fold']}, "
+            f"[Test {idx}/{len(specs)}] {spec['backbone']} (fold={spec['fold']}, repr={repr_tag}, "
             f"weight={spec['weight']:.3g}, tta={tta_mode}, T={temp:.3f}) <- {spec['path'].name}"
         )
         model, _ = load_model_from_checkpoint(
@@ -755,6 +782,7 @@ def run_test_inference(
                 device=device,
                 tta_mode=tta_mode,
                 max_batches=max_batches,
+                log_polar=spec["log_polar"],
             )
             test_probs_i = apply_temperature(out["logits"], temp)
         else:
@@ -764,6 +792,7 @@ def run_test_inference(
                 device=device,
                 tta_mode=tta_mode,
                 max_batches=max_batches,
+                log_polar=spec["log_polar"],
             )
             test_probs_i = out["probs"]
         del model

@@ -2041,6 +2041,7 @@ def predict_logits(
     device: torch.device,
     tta_mode: str = "none",
     max_batches: int | None = None,
+    log_polar: bool = False,
 ) -> dict[str, np.ndarray | list[str] | None]:
     """Run inference collecting raw class logits (averaged across optional TTA views).
 
@@ -2050,6 +2051,7 @@ def predict_logits(
         device: Active PyTorch compute device.
         tta_mode: Deterministic TTA symmetry mode forwarded to ``get_tta_views()``.
         max_batches: Optional batch cap for fast smoke tests.
+        log_polar: If True, use symmetry-exact log-polar TTA views along ``dim=-2``.
 
     Returns:
         Dictionary containing ``'logits'`` (``(N, C)`` float32), ``'probs'``
@@ -2076,7 +2078,7 @@ def predict_logits(
             x, y, ids = _unpack_inference_batch(batch)
             x = x.to(device, non_blocking=non_blocking)
 
-            views = get_tta_views(x, mode=tta_mode)
+            views = get_tta_views(x, mode=tta_mode, log_polar=log_polar)
             view_logits = [model(view).float() for view in views]
             mean_logits = torch.stack(view_logits, dim=0).mean(dim=0)
             all_logits.append(mean_logits.cpu())
@@ -2112,6 +2114,7 @@ def predict_proba(
     tta_mode: str = "none",
     max_batches: int | None = None,
     temperature: float = 1.0,
+    log_polar: bool = False,
 ) -> dict[str, np.ndarray | list[str] | None]:
     """Run inference (with optional deterministic TTA and temperature scaling) on a DataLoader.
 
@@ -2128,6 +2131,7 @@ def predict_proba(
         tta_mode: Deterministic TTA symmetry mode forwarded to ``get_tta_views()``.
         max_batches: Optional batch cap for smoke tests.
         temperature: Positive softmax temperature divisor (default ``1.0``).
+        log_polar: If True, use symmetry-exact log-polar TTA views along ``dim=-2``.
 
     Returns:
         Dictionary of ``probs``, ``preds``, ``labels``, and ``ids``.
@@ -2162,7 +2166,7 @@ def predict_proba(
             x, y, ids = _unpack_inference_batch(batch)
             x = x.to(device, non_blocking=non_blocking)
 
-            views = get_tta_views(x, mode=tta_mode)
+            views = get_tta_views(x, mode=tta_mode, log_polar=log_polar)
             view_probs: list[torch.Tensor] = []
             for view in views:
                 if has_proba_method:
@@ -2199,6 +2203,7 @@ def predict(
     device: torch.device,
     tta_mode: str = "none",
     max_batches: int | None = None,
+    log_polar: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ground-truth and predicted class labels for a labeled DataLoader.
 
@@ -2208,6 +2213,7 @@ def predict(
         device: Target compute device.
         tta_mode: Deterministic TTA preset forwarded to ``predict_proba()``.
         max_batches: Optional batch cap for dry runs.
+        log_polar: If True, use symmetry-exact log-polar TTA views along ``dim=-2``.
 
     Returns:
         Tuple ``(y_true, y_pred)`` of 1D int64 NumPy arrays.
@@ -2215,7 +2221,14 @@ def predict(
     Raises:
         ValueError: If ``loader`` does not yield ground-truth labels.
     """
-    result = predict_proba(model, loader, device, tta_mode=tta_mode, max_batches=max_batches)
+    result = predict_proba(
+        model,
+        loader,
+        device,
+        tta_mode=tta_mode,
+        max_batches=max_batches,
+        log_polar=log_polar,
+    )
     if result["labels"] is None:
         raise ValueError("predict() requires a labeled DataLoader; use predict_proba() for unlabeled test data.")
     return result["labels"], result["preds"]
@@ -2228,6 +2241,7 @@ def evaluate_tta_modes(
     modes: Sequence[str] = ("none", "mirror", "flips", "rot90", "d4"),
     metric: str = "weighted_f1",
     max_batches: int | None = None,
+    log_polar: bool = False,
 ) -> pd.Series:
     """Benchmark deterministic TTA presets on a labeled validation DataLoader.
 
@@ -2238,13 +2252,21 @@ def evaluate_tta_modes(
         modes: Sequence of TTA preset names in ``VALID_TTA_MODES``.
         metric: Monitored evaluation score key in ``VALID_METRICS``.
         max_batches: Optional batch cap for quick tests.
+        log_polar: If True, evaluate symmetry-exact log-polar TTA views.
 
     Returns:
         ``pd.Series`` indexed by TTA mode containing validation scores.
     """
     scores: dict[str, float] = {}
     for mode in modes:
-        y_true, y_pred = predict(model, loader, device, tta_mode=mode, max_batches=max_batches)
+        y_true, y_pred = predict(
+            model,
+            loader,
+            device,
+            tta_mode=mode,
+            max_batches=max_batches,
+            log_polar=log_polar,
+        )
         scores[mode] = compute_score(y_true, y_pred, metric=metric)
     return pd.Series(scores, name=f"Validation {METRIC_LABELS.get(metric, metric)}")
 
