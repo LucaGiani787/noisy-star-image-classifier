@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import pickle
 
 import numpy as np
 import pandas as pd
@@ -13,6 +14,7 @@ from torchvision import tv_tensors
 
 from noisy_star_image_classifier.dataset import (
     GammaStretch,
+    LogPolarTransform,
     RandomRot90,
     StarImageDataset,
     compute_fold_rgb_stats,
@@ -131,3 +133,87 @@ def test_star_image_dataset_and_stretched_fold_stats(tmp_path: Path) -> None:
     assert len(mean_rgb) == 3 and len(std_rgb) == 3
     assert all(0.0 < m < 1.0 for m in mean_rgb)
     assert all(s > 0.0 for s in std_rgb)
+
+    lp_mean, lp_std = compute_fold_rgb_stats(meta_dir, df, data_dir=tmp_path, log_polar=True)
+    assert len(lp_mean) == 3 and len(lp_std) == 3
+    assert all(0.0 < m < 1.0 for m in lp_mean)
+    assert all(s > 0.0 for s in lp_std)
+
+
+def test_log_polar_transform_geometry_equivariance_and_pickle() -> None:
+    """Verify LogPolarTransform preserves shape/wrapper, maps rotations to angular rolls, and pickles cleanly."""
+    lp = LogPolarTransform(min_radius=1.0)
+    # Build a synthetic Cartesian image with a bright radial spoke along +x (theta = 0)
+    h = w = 64
+    y_coords, x_coords = torch.meshgrid(
+        torch.arange(h, dtype=torch.float32) - (h - 1) / 2.0,
+        torch.arange(w, dtype=torch.float32) - (w - 1) / 2.0,
+        indexing="ij",
+    )
+    angle = torch.atan2(y_coords, x_coords)
+    radius = torch.sqrt(x_coords**2 + y_coords**2)
+    # Smooth azimuthal pattern cos(angle) * exp(-radius / 20)
+    pattern = (0.5 + 0.4 * torch.cos(angle)) * torch.exp(-radius / 20.0)
+    img = pattern.unsqueeze(0).repeat(3, 1, 1)
+    tv_img = tv_tensors.Image(img)
+
+    warped = lp(tv_img)
+    assert isinstance(warped, tv_tensors.Image)
+    assert warped.shape == (3, h, w) and warped.dtype == torch.float32
+    assert torch.isfinite(warped).all()
+
+    # Exact 90-degree rotation equivariance:
+    # torch.rot90(k=1, dims=(-2, -1)) rotates CCW in image coordinates, so sampling
+    # rot_cart at theta reads img at (theta + pi/2), matching torch.roll(shifts=-H//4).
+    rot_cart = torch.rot90(img, k=1, dims=(-2, -1))
+    warped_rot = lp(rot_cart)
+    rolled = torch.roll(warped.as_subclass(torch.Tensor), shifts=-(h // 4), dims=-2)
+    assert torch.allclose(warped_rot, rolled, atol=1e-5)
+
+    # Pickle round-trip (required for Windows DataLoader spawn workers)
+    restored = pickle.loads(pickle.dumps(lp))
+    assert restored._grid_cache == {}
+    assert torch.allclose(restored(img), warped.as_subclass(torch.Tensor), atol=1e-6)
+
+    # Invalid constructor parameters raise ValueError
+    with pytest.raises(ValueError):
+        LogPolarTransform(min_radius=0.0)
+    with pytest.raises(ValueError):
+        LogPolarTransform(min_radius=5.0, max_radius=5.0)
+
+
+def test_log_polar_transforms_and_tta_views() -> None:
+    """Verify log-polar transforms keep galaxies centered and exact log-polar D4 TTA preserves radial axis."""
+    from torchvision.transforms import v2 as transforms
+
+    img = Image.fromarray(np.full((64, 64, 3), 100, dtype=np.uint8), mode="RGB")
+    cart_tf = get_train_transforms(image_size=64, preset="geometric", normalization="imagenet", log_polar=False)
+    train_tf = get_train_transforms(image_size=64, preset="all", normalization="imagenet", log_polar=True)
+    override_tf = get_train_transforms(
+        image_size=64, preset="geometric", normalization="imagenet", log_polar=True, translate=(0.02, 0.02)
+    )
+    eval_tf = get_eval_transforms(image_size=64, log_polar=True)
+
+    # Verify default translate="auto": (0.1, 0.1) for Cartesian, None (zero center shift) for Log-Polar
+    cart_affines = [op for op in cart_tf.transforms if isinstance(op, transforms.RandomAffine)]
+    lp_affines = [op for op in train_tf.transforms if isinstance(op, transforms.RandomAffine)]
+    ov_affines = [op for op in override_tf.transforms if isinstance(op, transforms.RandomAffine)]
+    assert len(cart_affines) == 1 and cart_affines[0].translate == (0.1, 0.1)
+    assert len(lp_affines) == 1 and lp_affines[0].translate is None
+    assert len(ov_affines) == 1 and ov_affines[0].translate == (0.02, 0.02)
+
+    t_out = train_tf(img)
+    e_out = eval_tf(img)
+    assert t_out.shape == (3, 64, 64) and torch.isfinite(t_out).all()
+    assert e_out.shape == (3, 64, 64) and torch.isfinite(e_out).all()
+
+    # Build tensor varying strictly along radial axis (dim=-1): log-polar TTA must NEVER transpose it
+    radial_grad = torch.linspace(0.0, 1.0, 16).view(1, 1, 1, 16).expand(2, 3, 16, 16).clone()
+    expected_counts = {"none": 1, "mirror": 2, "flips": 4, "rot90": 4, "d4": 8}
+    for mode, count in expected_counts.items():
+        views = get_tta_views(radial_grad, mode=mode, log_polar=True)
+        assert len(views) == count
+        for view in views:
+            assert view.shape == radial_grad.shape
+            # Purely radial signal is strictly invariant under all rotations and flips!
+            assert torch.allclose(view, radial_grad, atol=1e-6)

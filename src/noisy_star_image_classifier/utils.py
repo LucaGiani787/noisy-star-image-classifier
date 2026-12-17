@@ -52,6 +52,7 @@ PALETTE: list[str] = [
 IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 VALID_METRICS: tuple[str, ...] = ("weighted_f1", "macro_f1", "accuracy")
+VALID_BLEND_MODES: tuple[str, ...] = ("arithmetic", "geometric")
 METRIC_LABELS: dict[str, str] = {
     "loss": "Loss",
     "weighted_f1": "F1 score (weighted)",
@@ -2040,6 +2041,7 @@ def predict_logits(
     device: torch.device,
     tta_mode: str = "none",
     max_batches: int | None = None,
+    log_polar: bool = False,
 ) -> dict[str, np.ndarray | list[str] | None]:
     """Run inference collecting raw class logits (averaged across optional TTA views).
 
@@ -2049,6 +2051,7 @@ def predict_logits(
         device: Active PyTorch compute device.
         tta_mode: Deterministic TTA symmetry mode forwarded to ``get_tta_views()``.
         max_batches: Optional batch cap for fast smoke tests.
+        log_polar: If True, use symmetry-exact log-polar TTA views along ``dim=-2``.
 
     Returns:
         Dictionary containing ``'logits'`` (``(N, C)`` float32), ``'probs'``
@@ -2075,7 +2078,7 @@ def predict_logits(
             x, y, ids = _unpack_inference_batch(batch)
             x = x.to(device, non_blocking=non_blocking)
 
-            views = get_tta_views(x, mode=tta_mode)
+            views = get_tta_views(x, mode=tta_mode, log_polar=log_polar)
             view_logits = [model(view).float() for view in views]
             mean_logits = torch.stack(view_logits, dim=0).mean(dim=0)
             all_logits.append(mean_logits.cpu())
@@ -2111,6 +2114,7 @@ def predict_proba(
     tta_mode: str = "none",
     max_batches: int | None = None,
     temperature: float = 1.0,
+    log_polar: bool = False,
 ) -> dict[str, np.ndarray | list[str] | None]:
     """Run inference (with optional deterministic TTA and temperature scaling) on a DataLoader.
 
@@ -2127,6 +2131,7 @@ def predict_proba(
         tta_mode: Deterministic TTA symmetry mode forwarded to ``get_tta_views()``.
         max_batches: Optional batch cap for smoke tests.
         temperature: Positive softmax temperature divisor (default ``1.0``).
+        log_polar: If True, use symmetry-exact log-polar TTA views along ``dim=-2``.
 
     Returns:
         Dictionary of ``probs``, ``preds``, ``labels``, and ``ids``.
@@ -2161,7 +2166,7 @@ def predict_proba(
             x, y, ids = _unpack_inference_batch(batch)
             x = x.to(device, non_blocking=non_blocking)
 
-            views = get_tta_views(x, mode=tta_mode)
+            views = get_tta_views(x, mode=tta_mode, log_polar=log_polar)
             view_probs: list[torch.Tensor] = []
             for view in views:
                 if has_proba_method:
@@ -2198,6 +2203,7 @@ def predict(
     device: torch.device,
     tta_mode: str = "none",
     max_batches: int | None = None,
+    log_polar: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ground-truth and predicted class labels for a labeled DataLoader.
 
@@ -2207,6 +2213,7 @@ def predict(
         device: Target compute device.
         tta_mode: Deterministic TTA preset forwarded to ``predict_proba()``.
         max_batches: Optional batch cap for dry runs.
+        log_polar: If True, use symmetry-exact log-polar TTA views along ``dim=-2``.
 
     Returns:
         Tuple ``(y_true, y_pred)`` of 1D int64 NumPy arrays.
@@ -2214,7 +2221,14 @@ def predict(
     Raises:
         ValueError: If ``loader`` does not yield ground-truth labels.
     """
-    result = predict_proba(model, loader, device, tta_mode=tta_mode, max_batches=max_batches)
+    result = predict_proba(
+        model,
+        loader,
+        device,
+        tta_mode=tta_mode,
+        max_batches=max_batches,
+        log_polar=log_polar,
+    )
     if result["labels"] is None:
         raise ValueError("predict() requires a labeled DataLoader; use predict_proba() for unlabeled test data.")
     return result["labels"], result["preds"]
@@ -2227,6 +2241,7 @@ def evaluate_tta_modes(
     modes: Sequence[str] = ("none", "mirror", "flips", "rot90", "d4"),
     metric: str = "weighted_f1",
     max_batches: int | None = None,
+    log_polar: bool = False,
 ) -> pd.Series:
     """Benchmark deterministic TTA presets on a labeled validation DataLoader.
 
@@ -2237,13 +2252,21 @@ def evaluate_tta_modes(
         modes: Sequence of TTA preset names in ``VALID_TTA_MODES``.
         metric: Monitored evaluation score key in ``VALID_METRICS``.
         max_batches: Optional batch cap for quick tests.
+        log_polar: If True, evaluate symmetry-exact log-polar TTA views.
 
     Returns:
         ``pd.Series`` indexed by TTA mode containing validation scores.
     """
     scores: dict[str, float] = {}
     for mode in modes:
-        y_true, y_pred = predict(model, loader, device, tta_mode=mode, max_batches=max_batches)
+        y_true, y_pred = predict(
+            model,
+            loader,
+            device,
+            tta_mode=mode,
+            max_batches=max_batches,
+            log_polar=log_polar,
+        )
         scores[mode] = compute_score(y_true, y_pred, metric=metric)
     return pd.Series(scores, name=f"Validation {METRIC_LABELS.get(metric, metric)}")
 
@@ -2706,21 +2729,40 @@ def load_model_from_checkpoint(
 def blend_probabilities(
     prob_arrays: Sequence[np.ndarray],
     weights: Sequence[float] | None = None,
+    mode: str = "arithmetic",
+    eps: float = 1e-12,
 ) -> np.ndarray:
-    """Compute a normalized weighted average across multiple probability matrices.
+    """Blend multiple probability matrices via weighted arithmetic or geometric mean.
+
+    When ``mode == 'arithmetic'`` (default), returns the weighted linear average
+    ``sum_m w_m * p_m``. When ``mode == 'geometric'``, computes the weighted
+    geometric mean (log-opinion pool) in log space with numerical stabilization
+    and re-normalizes every row so class probabilities sum to ``1.0``.
 
     Args:
         prob_arrays: Non-empty sequence of float arrays with identical shape ``(N, C)``.
         weights: Optional sequence of non-negative weights (strictly positive sum)
-            aligned with ``prob_arrays``; defaults to uniform averaging.
+            aligned with ``prob_arrays``; defaults to uniform weighting.
+        mode: Blending strategy in ``VALID_BLEND_MODES`` (``'arithmetic'`` or
+            ``'geometric'``).
+        eps: Positive lower probability floor used to guard ``log(0)`` under
+            ``mode == 'geometric'``.
 
     Returns:
         Blended float32 probability array of shape ``(N, C)``.
 
     Raises:
-        ValueError: If ``prob_arrays`` is empty, shapes mismatch, values are non-finite,
-            or ``weights`` are invalid.
+        ValueError: If ``prob_arrays`` is empty, shapes mismatch, values are non-finite
+            (or negative under geometric mode), ``mode``/``eps`` are invalid, or
+            ``weights`` are invalid.
     """
+    if mode not in VALID_BLEND_MODES:
+        raise ValueError(
+            f"Unknown blend mode {mode!r}. Valid choices: {list(VALID_BLEND_MODES)}."
+        )
+    eps_val = float(eps)
+    if not math.isfinite(eps_val) or eps_val <= 0.0:
+        raise ValueError(f"eps must be finite and > 0.0; got {eps!r}.")
     if not prob_arrays:
         raise ValueError("blend_probabilities() requires at least one probability matrix.")
 
@@ -2735,6 +2777,8 @@ def blend_probabilities(
             )
         if not np.isfinite(arr).all():
             raise ValueError(f"Probability array {idx} contains NaN or infinite values.")
+        if mode == "geometric" and (arr < 0.0).any():
+            raise ValueError(f"Probability array {idx} contains negative values invalid for geometric blending.")
 
     if weights is None:
         norm_weights = np.full(len(arrays), 1.0 / len(arrays), dtype=np.float64)
@@ -2748,9 +2792,21 @@ def blend_probabilities(
             raise ValueError("Ensemble weights must be finite, non-negative, and sum to > 0.")
         norm_weights = w / w.sum()
 
-    blended = np.zeros(ref_shape, dtype=np.float64)
+    if mode == "arithmetic":
+        blended = np.zeros(ref_shape, dtype=np.float64)
+        for arr, weight in zip(arrays, norm_weights):
+            blended += arr * weight
+        return blended.astype(np.float32)
+
+    # Numerically stabilized weighted geometric mean (log-opinion pool)
+    log_blend = np.zeros(ref_shape, dtype=np.float64)
     for arr, weight in zip(arrays, norm_weights):
-        blended += arr * weight
+        if weight > 0.0:
+            log_blend += weight * np.log(np.clip(arr, eps_val, None))
+    log_blend -= log_blend.max(axis=1, keepdims=True)
+    unnorm = np.exp(log_blend)
+    row_sums = unnorm.sum(axis=1, keepdims=True)
+    blended = unnorm / np.clip(row_sums, eps_val, None)
     return blended.astype(np.float32)
 
 
@@ -3592,6 +3648,7 @@ def load_test_probabilities(path: Path | str) -> dict:
         checkpoints = [str(item) for item in data["checkpoints"].tolist()] if "checkpoints" in data else []
         weights = [float(item) for item in data["weights"].tolist()] if "weights" in data else []
         tta_mode = str(data["tta_mode"].item()) if "tta_mode" in data else None
+        blend_mode = str(data["blend_mode"].item()) if "blend_mode" in data else None
         temperatures = (
             [float(item) for item in data["temperatures"].tolist()]
             if "temperatures" in data
@@ -3617,6 +3674,7 @@ def load_test_probabilities(path: Path | str) -> dict:
         "checkpoints": checkpoints,
         "weights": weights,
         "tta_mode": tta_mode,
+        "blend_mode": blend_mode,
         "temperatures": temperatures,
         "path": str(npz_path),
     }
@@ -3681,14 +3739,16 @@ def build_pseudo_labels(
     max_per_class: int | None = None,
     split: str = "test",
     expected_ids: Sequence[str] | None = None,
+    blend_mode: str = "arithmetic",
 ) -> tuple[pd.DataFrame, dict]:
     """Filter blended teacher test probabilities into high-confidence pseudo-labels.
 
-    Averages one or more teacher probability matrices via ``blend_probabilities()``
-    and retains samples whose top-1 probability meets ``min_confidence``, whose
-    top-1 minus top-2 gap meets ``min_margin``, and (optionally) whose individual
-    teachers all agree on the predicted class. Optionally caps accepted samples
-    per class by descending confidence to preserve class balance.
+    Blends one or more teacher probability matrices via ``blend_probabilities()``
+    (supporting ``'arithmetic'`` and ``'geometric'`` weighting) and retains samples
+    whose top-1 probability meets ``min_confidence``, whose top-1 minus top-2 gap
+    meets ``min_margin``, and (optionally) whose individual teachers all agree on
+    the predicted class. Optionally caps accepted samples per class by descending
+    confidence to preserve class balance.
 
     Args:
         probs_list: Non-empty sequence of aligned ``(N, C)`` teacher probability matrices.
@@ -3703,6 +3763,8 @@ def build_pseudo_labels(
         split: Subdirectory name under ``data_dir`` used to construct ``relative_path``.
         expected_ids: Optional set/sequence of valid competition test IDs; raises
             ``ValueError`` if any ID in ``ids`` is not a valid member.
+        blend_mode: Probability blending mode in ``VALID_BLEND_MODES`` (default
+            ``'arithmetic'``).
 
     Returns:
         Tuple ``(pseudo_df, summary)`` where ``pseudo_df`` has columns
@@ -3711,7 +3773,7 @@ def build_pseudo_labels(
         rates, confidence sweep counts, and per-class breakdowns.
 
     Raises:
-        ValueError: If thresholds, caps, IDs, or probability matrices are invalid.
+        ValueError: If thresholds, caps, IDs, blend mode, or probability matrices are invalid.
     """
     if not 0.0 < min_confidence <= 1.0:
         raise ValueError(f"min_confidence must lie in (0.0, 1.0]; got {min_confidence}.")
@@ -3732,7 +3794,7 @@ def build_pseudo_labels(
                 f"Found {len(unknown_ids)} unexpected ID(s) outside expected_ids (e.g. {sample_bad})."
             )
 
-    blended = blend_probabilities(probs_list, weights=weights)
+    blended = blend_probabilities(probs_list, weights=weights, mode=blend_mode)
     n_samples, num_classes = blended.shape
     if len(id_list) != n_samples:
         raise ValueError(
@@ -3809,6 +3871,7 @@ def build_pseudo_labels(
         "n_accepted": n_accepted,
         "acceptance_rate_pct": round(100.0 * n_accepted / max(n_samples, 1), 2),
         "n_teachers": int(n_teachers),
+        "blend_mode": blend_mode,
         "num_classes": int(num_classes),
         "min_confidence": float(min_confidence),
         "min_margin": float(min_margin),

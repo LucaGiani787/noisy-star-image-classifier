@@ -16,6 +16,7 @@ from noisy_star_image_classifier.utils import (
     append_experiment_log,
     apply_temperature,
     blend_probabilities,
+    build_pseudo_labels,
     collect_run_metadata,
     compute_ece,
     export_submission,
@@ -120,13 +121,52 @@ def test_temperature_scaling_and_ece() -> None:
 
 
 def test_blend_probabilities_and_submission_export(tmp_path: Path) -> None:
-    """Verify weighted probability blending and validated Kaggle submission CSV export."""
+    """Verify arithmetic and weighted geometric probability blending plus submission export."""
     p1 = np.array([[0.8, 0.2, 0.0], [0.1, 0.7, 0.2]], dtype=np.float32)
     p2 = np.array([[0.2, 0.8, 0.0], [0.2, 0.6, 0.2]], dtype=np.float32)
-    blended = blend_probabilities([p1, p2], weights=[0.75, 0.25])
+    blended = blend_probabilities([p1, p2], weights=[0.75, 0.25], mode="arithmetic")
     assert blended.shape == (2, 3)
     assert float(blended[0, 0]) == pytest.approx(0.65, rel=1e-5)
     assert np.allclose(blended.sum(axis=1), 1.0, atol=1e-5)
+
+    # Weighted geometric mean: exact closed form & zero-probability numerical stability
+    g_blended = blend_probabilities([p1, p2], weights=[0.75, 0.25], mode="geometric")
+    assert g_blended.shape == (2, 3)
+    assert np.isfinite(g_blended).all()
+    assert np.allclose(g_blended.sum(axis=1), 1.0, atol=1e-5)
+    # Closed-form check for row 0: (0.8^0.75 * 0.2^0.25) vs (0.2^0.75 * 0.8^0.25)
+    raw0 = 0.8**0.75 * 0.2**0.25
+    raw1 = 0.2**0.75 * 0.8**0.25
+    assert float(g_blended[0, 0]) == pytest.approx(raw0 / (raw0 + raw1), rel=1e-5)
+    assert float(g_blended[0, 2]) < 1e-8
+
+    # Consensus sharpening: geometric mean penalizes near-zero veto harder than arithmetic mean
+    v1 = np.array([[0.50, 0.49, 0.01]], dtype=np.float32)
+    v2 = np.array([[0.01, 0.60, 0.39]], dtype=np.float32)
+    arith = blend_probabilities([v1, v2], mode="arithmetic")
+    geom = blend_probabilities([v1, v2], mode="geometric")
+    assert float(geom[0, 0]) < float(arith[0, 0])
+    assert float(geom[0, 1]) > float(arith[0, 1])
+
+    # Single-model geometric mean equals normalized input
+    single_g = blend_probabilities([p1], mode="geometric")
+    assert np.allclose(single_g, p1, atol=1e-5)
+
+    with pytest.raises(ValueError):
+        blend_probabilities([p1, p2], mode="harmonic")
+    with pytest.raises(ValueError):
+        blend_probabilities([np.array([[-0.1, 1.1]], dtype=np.float32)], mode="geometric")
+
+    # build_pseudo_labels records blend_mode in summary
+    pseudo_df, pseudo_sum = build_pseudo_labels(
+        [p1, p2],
+        ids=["test_00000", "test_00001"],
+        weights=[0.75, 0.25],
+        min_confidence=0.5,
+        blend_mode="geometric",
+    )
+    assert pseudo_sum["blend_mode"] == "geometric"
+    assert len(pseudo_df) == 2
 
     ids = [f"test_{i:05d}" for i in range(5)]
     probs = np.eye(10, dtype=np.float32)[:5]
