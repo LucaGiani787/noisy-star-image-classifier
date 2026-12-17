@@ -47,9 +47,11 @@ from noisy_star_image_classifier.model import SUPPORTED_BACKBONES
 from noisy_star_image_classifier.utils import (
     IMAGENET_MEAN,
     IMAGENET_STD,
+    append_experiment_log,
     apply_plot_style,
     apply_temperature,
     blend_probabilities,
+    collect_run_metadata,
     compute_classification_metrics,
     compute_ece,
     compute_score,
@@ -64,6 +66,7 @@ from noisy_star_image_classifier.utils import (
     predict_proba,
     print_classification_metrics,
     set_seed,
+    to_json_safe,
     top_confusion_pairs,
 )
 
@@ -127,9 +130,19 @@ def build_parser() -> argparse.ArgumentParser:
     # Paths & outputs
     parser.add_argument("--data-dir", type=Path, default=REPO_ROOT / "data")
     parser.add_argument("--metadata-dir", type=Path, default=None)
+    parser.add_argument("--models-dir", type=Path, default=REPO_ROOT / "models")
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--submission-path", type=Path, default=None)
     parser.add_argument("--run-name", type=str, default=None)
+    parser.add_argument(
+        "--experiment-log",
+        type=Path,
+        default=None,
+        help=(
+            "Optional JSONL ledger path (default: models/<backbone>/experiments.jsonl for "
+            "single-backbone runs or models/ensemble/experiments.jsonl for multi-backbone runs)."
+        ),
+    )
     parser.add_argument(
         "--save-probs",
         action="store_true",
@@ -188,28 +201,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _json_safe(obj: object) -> object:
-    """Recursively convert Paths, tensors, and NumPy scalars into JSON-safe primitives.
+def _resolve_experiment_log_path(
+    experiment_log: Path | None,
+    models_dir: Path,
+    backbones: Sequence[str],
+) -> Path:
+    """Resolve the destination JSONL ledger path for an evaluation run.
+
+    Single-backbone evaluations append to ``models/<backbone>/experiments.jsonl``;
+    multi-backbone ensembles append to ``models/ensemble/experiments.jsonl`` unless
+    an explicit ``experiment_log`` override is provided.
 
     Args:
-        obj: Arbitrary Python object, container, path, or numeric scalar.
+        experiment_log: Optional user-supplied ledger path override.
+        models_dir: Root models directory containing per-backbone subdirectories.
+        backbones: Ordered sequence of unique backbone identifiers evaluated.
 
     Returns:
-        JSON-serializable equivalent of ``obj``.
+        Destination ``Path`` for the append-only JSONL ledger.
     """
-    if isinstance(obj, Path):
-        return str(obj)
-    if isinstance(obj, torch.Tensor):
-        return obj.detach().cpu().tolist()
-    if isinstance(obj, np.integer):
-        return int(obj)
-    if isinstance(obj, np.floating):
-        return float(obj)
-    if isinstance(obj, dict):
-        return {str(k): _json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_json_safe(v) for v in obj]
-    return obj
+    if experiment_log is not None:
+        return Path(experiment_log)
+    if len(backbones) == 1:
+        return Path(models_dir) / backbones[0] / "experiments.jsonl"
+    return Path(models_dir) / "ensemble" / "experiments.jsonl"
 
 
 def resolve_checkpoints_and_weights(
@@ -338,6 +353,41 @@ def inspect_checkpoint_specs(
         use_hypercolumn = bool(cfg.get("use_hypercolumn", False))
         hc_stages_raw = cfg.get("hypercolumn_stages")
         hypercolumn_stages = [int(s) for s in hc_stages_raw] if hc_stages_raw is not None else None
+        training_hparam_keys = (
+            "pretrained",
+            "fine_tuned_stages",
+            "freeze_batch_norm",
+            "augmentation",
+            "exclude_issues",
+            "exclude_val_issues",
+            "pseudo_labels_path",
+            "pseudo_min_confidence",
+            "pseudo_max_per_class",
+            "pseudo_weight",
+            "pseudo_confidence_weighting",
+            "n_gold_train",
+            "n_pseudo_train",
+            "batch_size",
+            "eval_batch_size",
+            "optimizer",
+            "scheduler",
+            "epochs",
+            "base_epochs",
+            "ft_epochs",
+            "lr",
+            "base_lr",
+            "ft_lr",
+            "backbone_lr_factor",
+            "weight_decay",
+            "label_smoothing",
+            "use_class_weights",
+            "patience",
+            "max_grad_norm",
+            "metric",
+            "seed",
+        )
+        training_hparams = {k: cfg[k] for k in training_hparam_keys if k in cfg}
+        ckpt_metadata = payload.get("metadata") or {}
         specs.append(
             {
                 "path": path,
@@ -357,6 +407,8 @@ def inspect_checkpoint_specs(
                 "mean": mean,
                 "std": std,
                 "temperature": 1.0,
+                "training_hyperparameters": training_hparams,
+                "checkpoint_metadata": dict(ckpt_metadata),
             }
         )
     return specs
@@ -742,6 +794,7 @@ def main(argv: list[str] | None = None) -> None:
     apply_plot_style()
     set_seed(args.seed)
     device = get_device(prefer_cuda=not args.prefer_cpu)
+    run_metadata = collect_run_metadata(device=device, repo_root=REPO_ROOT)
     metadata_dir = args.metadata_dir if args.metadata_dir is not None else args.data_dir / "metadata"
 
     ckpt_paths, ckpt_weights = resolve_checkpoints_and_weights(
@@ -933,9 +986,14 @@ def main(argv: list[str] | None = None) -> None:
             np.savez_compressed(probs_path, **save_kwargs)
             print(f"Saved blended test probabilities to: {probs_path}")
 
+    unique_backbones = sorted({str(s["backbone"]) for s in specs})
     summary = {
+        "timestamp": run_metadata["timestamp"],
         "run_name": run_name,
+        "output_dir": str(output_dir),
+        "backbones": unique_backbones,
         "device": str(device),
+        "metadata": run_metadata,
         "selected_tta_mode": selected_tta,
         "calibrate_temperature": bool(args.calibrate_temperature),
         "exclude_val_issues": list(args.exclude_val_issues) if args.exclude_val_issues else [],
@@ -947,10 +1005,51 @@ def main(argv: list[str] | None = None) -> None:
         "dry_run": args.max_batches is not None,
     }
     (output_dir / "eval_summary.json").write_text(
-        json.dumps(_json_safe(summary), indent=2) + "\n",
+        json.dumps(to_json_safe(summary), indent=2) + "\n",
         encoding="utf-8",
     )
+
+    experiment_log_path = _resolve_experiment_log_path(
+        experiment_log=args.experiment_log,
+        models_dir=args.models_dir,
+        backbones=unique_backbones,
+    )
+    eval_metrics = oof_summary.get("overall_metrics") if isinstance(oof_summary, dict) else None
+    cal_ledger = None
+    if isinstance(oof_summary, dict) and isinstance(oof_summary.get("calibration"), dict):
+        cal_ledger = {
+            k: v
+            for k, v in oof_summary["calibration"].items()
+            if k != "per_checkpoint" and not str(k).startswith("_")
+        }
+    ledger_record = {
+        "timestamp": run_metadata["timestamp"],
+        "source": "cli_evaluate",
+        "run_name": run_name,
+        "output_dir": str(output_dir),
+        "backbone": unique_backbones[0] if len(unique_backbones) == 1 else "ensemble",
+        "backbones": unique_backbones,
+        "n_checkpoints": len(specs),
+        "folds": oof_summary.get("folds_evaluated") if isinstance(oof_summary, dict) else None,
+        "dry_run": args.max_batches is not None,
+        "config": {
+            "checkpoints": [str(s["path"]) for s in specs],
+            "weights": [float(s["weight"]) for s in specs],
+            "tta_mode": selected_tta,
+            "benchmark_tta": bool(args.benchmark_tta),
+            "calibrate_temperature": bool(args.calibrate_temperature),
+            "exclude_val_issues": list(args.exclude_val_issues) if args.exclude_val_issues else [],
+            "batch_size": int(args.batch_size),
+            "seed": int(args.seed),
+        },
+        "metrics": eval_metrics,
+        "calibration": cal_ledger,
+        "submission_path": str(submission_path) if submission_summary is not None else None,
+        "metadata": run_metadata,
+    }
+    logged_path = append_experiment_log(experiment_log_path, ledger_record)
     print(f"\nEvaluation artifacts saved to: {output_dir}")
+    print(f"Experiment ledger updated: {logged_path}")
 
 
 if __name__ == "__main__":
