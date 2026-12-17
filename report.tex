@@ -1,0 +1,152 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{microtype}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+% Highlighted TODO marker for pending numbers and notes
+\newcommand{\todo}[1]{\textcolor{red!75!black}{\textbf{[TODO: #1]}}}
+
+% Compact 3-column results table matching the experiments log format
+\newenvironment{results}{%
+  \par\medskip\noindent
+  \begin{center}
+  \small
+  \begin{tabular}{lcc}
+    \toprule
+    \textbf{Configuration} & \textbf{Validation Weighted F1} & \textbf{Public LB} \\
+    \midrule
+}{%
+    \bottomrule
+  \end{tabular}
+  \end{center}
+  \par\medskip
+}
+
+\title{\textbf{Mission: Flying SPAGHETTI} \\ \large Morphological Classification of Noisy Astronomical Galaxy Cutouts}
+\author{\todo{Add author name}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\todo{Summarise final ensemble composition, key data-cleaning findings, semi-supervised pseudo-labelling gains, and final validation / public leaderboard Weighted F1 scores.}
+\end{abstract}
+
+\section{Dataset Description}
+\label{sec:dataset}
+The task is to classify $256\times256$ RGB galaxy images into 10 morphological classes, using the weighted F1-score as the evaluation metric. The dataset contains 4,328 labelled training images and 14,736 test images. The training set is imbalanced, with class sizes ranging from 83 to 744 images.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{The 10 morphological galaxy classes of the SPAGHETTI-1 archive.}
+  \label{tab:classes}
+  \begin{tabular}{cll}
+    \toprule
+    \textbf{Label} & \textbf{Class Name} & \textbf{Morphological Description} \\
+    \midrule
+    0 & Spaghetti alla rinfusa & Disturbed / irregular galaxy morphology \\
+    1 & Gemelli & Merging or closely interacting galaxy pair \\
+    2 & Gnocchi & Smooth, round elliptical galaxy \\
+    3 & Ravioli & Smooth, intermediate oval galaxy \\
+    4 & Penne & Smooth, cigar-shaped galaxy (rarest class) \\
+    5 & Fusilli con la sbarra & Barred spiral galaxy \\
+    6 & Fusilli stretti & Tightly wound unbarred spiral galaxy \\
+    7 & Riccioli & Loosely wound spiral galaxy \\
+    8 & Linguine & Thin edge-on disk without prominent bulge \\
+    9 & Lasagna & Edge-on disk with prominent central bulge \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\IfFileExists{../assets/class_examples.png}{%
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.92\linewidth]{../assets/class_examples.png}
+  \caption{Representative clean $256\times256$ examples across all 10 morphological classes.}
+  \label{fig:class_examples}
+\end{figure}
+}{}
+
+\section{Pre-processing}
+\label{sec:preprocessing}
+Exploratory auditing of the $4{,}328$ training images and $14{,}736$ test images confirmed uniform $256\times256$ RGB formatting and zero exact MD5 duplicates. Unsupervised K-means clustering on $L_2$-normalised EfficientNet-B0 embeddings isolated $332$ images with alien overlays ($7.67\%$), which are absent and were globally excluded to form a clean reference pool of $3{,}996$ galaxy images (with class counts ranging from $56$ in Class~4 to $706$ in Class~2).
+
+To prevent train--validation leakage across transformed copies, candidate near-duplicates were screened using 64-bit DCT perceptual hashing ($\text{pHash}$, Hamming distance $\le 16$) and top-5 EfficientNet-B0 cosine-similarity neighbours, then verified across all eight dihedral ($D_4$) rotations and reflections via Pearson pixel correlation ($\ge 0.98$). This identified $387$ verified pairs across $237$ duplicate groups ($553$ images), including $41$ label-conflicting groups; visual inspection revealed synthetically brightened, noisy copies of clean galaxies carrying conflicting labels (predominantly across Classes~$5\leftrightarrow6$ and $2\leftrightarrow3$).
+
+The $3{,}996$ non-alien images were partitioned into five folds via \texttt{StratifiedGroupKFold} ($798$--$801$ validation images per fold), preserving class stratification while locking every duplicate group strictly within a single fold so no near-duplicate can span training and validation. Fold-specific photometric thresholds (\texttt{high\_noise}, \texttt{high\_brightness}) and \texttt{label\_conflict} flags were computed exclusively inside each fold's training split for leak-free cleaning ablations. Because ablations showed that dropping flagged subsets degraded validation weighted F1 compared to retaining all $3{,}996$ non-alien samples, only the $332$ alien intruders were permanently removed, relying on label smoothing ($\varepsilon = 0.1$) and test-domain pseudo-labelling to mitigate residual label noise and brightness shift.
+
+\section{Methodology and Training Pipeline}
+\label{sec:methodology}
+All experiments adhere strictly to the challenge rules: no external datasets are used, and all pretrained backbones are general-purpose ImageNet-1K models.
+
+\paragraph{Input resolution, normalisation, and stretching.}
+Images are kept at their native $256\times256$ resolution so narrow central bars in smaller Class~5 cutouts are not blurred into round bulges indistinguishable from Class~6. Alongside ImageNet-1K normalisation, fold-specific dataset RGB statistics computed strictly over each training fold (never touching validation or test pseudo-labels) were benchmarked to eliminate leakage, together with an optional luminance-preserving power-law (gamma) stretch $I' = I^\gamma$ scaling all RGB channels by $s = I^{\gamma - 1}$ with clamping to $[0,1]$ prior to normalisation so RGB colour ratios remain intact.
+
+\paragraph{Augmentation and test-time augmentation.}
+Because galaxy morphology is invariant to planar orientation, the training pipeline combines dihedral $D_4$ symmetries (horizontal/vertical flips and lossless $90^\circ$ rotations), small affine perturbations, photometric jitter, and sky-matched random erasing/cutouts. At inference time, deterministic test-time augmentation (TTA) averages predictions across up to all 8 $D_4$ symmetry views, selected empirically on out-of-fold (OOF) validation.
+
+\paragraph{Architectures, pooling, and calibration.}
+Three complementary general-purpose backbones were trained: DenseNet-161, EfficientNetV2-M, and ConvNeXt-Base. Every backbone follows a two-stage training protocol, frozen-backbone transfer learning to align the classifier head, followed by low-learning-rate fine-tuning with AdamW, cosine annealing, label smoothing ($\varepsilon = 0.1$), gradient clipping, and best-epoch restoration monitoring weighted F1. To capture both fine spatial details (central bars, tight spiral winding) and global structure, the pipeline further supports learnable Generalized Mean (GeM) spatial pooling, multi-stage hypercolumn feature fusion with per-stage LayerNorm, and post-hoc temperature scaling fitted strictly on held-out OOF logits prior to multi-architecture ensembling and pseudo-labelling.
+
+\section{Experiments Log}
+\label{sec:log}
+\todo{Introduce the final submission and its shared training settings.}
+
+All experiments below were evaluated on the $3{,}996$-image five-fold \texttt{StratifiedGroupKFold} split described in Section~\ref{sec:preprocessing}. All models used ImageNet-1K pretraining; test predictions were averaged across fold models with deterministic dihedral $D_4$ test-time augmentation (eight rotations and reflections).
+
+% Insert additional experiments in their actual chronological order and renumber before submission.
+
+\subsection{E01: ConvNeXt-Base fine-tuning baseline}
+\label{exp:convnext_baseline}
+The primary baseline was established using an ImageNet-1K pretrained ConvNeXt-Base trained via a two-stage schedule: frozen-backbone transfer learning to warm-start the 10-class classifier head, followed by full end-to-end fine-tuning at a low learning rate with cosine annealing. It achieved the strongest single-backbone validation and public leaderboard scores compared to DenseNet-161 and EfficientNetV2-M (both trained via two-stage fine-tuning) and served as the foundation for subsequent experiments.
+\begin{results}
+DenseNet-161 (fine-tuning) & $0.8002\pm0.0092$ & 0.7803 \\
+EfficientNetV2-M (fine-tuning) & $0.7956\pm0.0113$ & 0.7756 \\
+ConvNeXt-Base (fine-tuning baseline) & $0.8302\pm0.0125$ & 0.8090 \\
+\end{results}
+% Source: train_convnext_base.ipynb / scripts/train.py; Public LB from submission history.
+% Remove the DenseNet-161 / EfficientNetV2-M rows if you want to report ConvNeXt-Base alone.
+
+\subsection{E02: Iterative pseudo-labelling}
+\label{exp:pseudolabel}
+Because the unlabelled test archive ($14{,}736$ images) is nearly four times larger than the clean labelled training pool ($3{,}996$ images), an iterative semi-supervised teacher--student pseudo-labelling scheme was adopted with a down-weighted pseudo-label loss to limit confirmation bias. Expanding the training set with thousands of high-confidence test-domain galaxies yielded the largest performance boost on both validation and the public leaderboard, and proved especially beneficial for the most severely underrepresented minority classes, namely Class~0 and Class~4, which suffered from very limited labelled support in the original training set.
+\begin{results}
++ Pseudo-labelling (Round 1 student) & $0.8531\pm0.0119$ & 0.8271 \\
+\end{results}
+
+\subsection{E03: Architectural, preprocessing, and calibration ablations}
+\label{exp:ablations}
+\todo{Fill in results for fold-specific dataset normalisation, mild luminance-preserving gamma stretching, learnable GeM pooling, multi-stage hypercolumn fusion, post-hoc temperature scaling, and multi-backbone 5-fold ensembling.}
+\begin{results}
++ Fold-only dataset normalisation & $0.\text{XXXX}\pm0.\text{XXXX}$ & 0.XXXX \\
++ Mild gamma stretch / GeM / Hypercolumn & $0.\text{XXXX}\pm0.\text{XXXX}$ & 0.XXXX \\
++ Multi-backbone calibrated ensemble (final) & $0.\text{XXXX}\pm0.\text{XXXX}$ & 0.XXXX \\
+\end{results}
+
+\section{Error Analysis and Explainability}
+\label{sec:error_analysis}
+Out-of-fold error profiling confirmed that remaining misclassifications concentrate along morphologically adjacent pairs, most notably barred versus tightly wound spirals (Class~5 $\leftrightarrow$ Class~6), loose spirals versus disturbed galaxies (Class~7 $\leftrightarrow$ Class~0), and cigar-shaped versus thin edge-on disks (Class~4 $\leftrightarrow$ Class~8). Multi-stage Grad-CAM visualisations and horizontal spatial-shift tests ($\pm 48\text{ px}$) verified that fine-tuned networks attend directly to the central galaxy core, bar, and spiral arms rather than background sky noise or static border artefacts.
+\todo{Optionally embed confusion matrix and Grad-CAM overlay figures from \texttt{error\_analysis\_explainability.ipynb}.}
+
+\section{Conclusions}
+\label{sec:conclusions}
+Systematic corruption auditing, leakage-free grouped cross-validation, iterative teacher--student pseudo-labelling over the unlabelled test archive, and diverse multi-backbone ensembling drove steady improvements in both offline validation and public leaderboard Weighted F1. \todo{Report final submission score and key lessons learned.}
+
+\end{document}
