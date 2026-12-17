@@ -47,6 +47,7 @@ from noisy_star_image_classifier.model import SUPPORTED_BACKBONES
 from noisy_star_image_classifier.utils import (
     IMAGENET_MEAN,
     IMAGENET_STD,
+    VALID_BLEND_MODES,
     append_experiment_log,
     apply_plot_style,
     apply_temperature,
@@ -112,6 +113,13 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         default=None,
         help="Optional positive ensemble weights per checkpoint or per --checkpoint-dirs group.",
+    )
+    parser.add_argument(
+        "--blend-mode",
+        type=str,
+        choices=VALID_BLEND_MODES,
+        default="arithmetic",
+        help="Ensemble probability blending rule: 'arithmetic' (default) or 'geometric' (weighted geometric mean).",
     )
     parser.add_argument(
         "--backbone",
@@ -481,6 +489,7 @@ def evaluate_oof(
     num_classes: int,
     exclude_val_issues: Sequence[str] | None = None,
     calibrate_temperature: bool = False,
+    blend_mode: str = "arithmetic",
     max_batches: int | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """Compute leak-free Out-Of-Fold predictions by evaluating each fold with its held-out checkpoints.
@@ -503,6 +512,8 @@ def evaluate_oof(
             using each fold's training-derived thresholds.
         calibrate_temperature: If True, perform post-hoc temperature scaling per
             checkpoint on its held-out validation logits.
+        blend_mode: Ensemble probability blending rule (``'arithmetic'`` or
+            ``'geometric'``).
         max_batches: Optional batch cap for dry runs.
 
     Returns:
@@ -603,9 +614,9 @@ def evaluate_oof(
             fold_weights.append(spec["weight"])
 
         assert ref_ids is not None and ref_labels is not None
-        blended_probs = blend_probabilities(fold_probs_list, weights=fold_weights)
+        blended_probs = blend_probabilities(fold_probs_list, weights=fold_weights, mode=blend_mode)
         if calibrate_temperature:
-            blended_raw = blend_probabilities(fold_raw_probs_list, weights=fold_weights)
+            blended_raw = blend_probabilities(fold_raw_probs_list, weights=fold_weights, mode=blend_mode)
             raw_probs_all.append(blended_raw)
             cal_probs_all.append(blended_probs)
             labels_all.append(ref_labels)
@@ -662,6 +673,7 @@ def evaluate_oof(
 
     summary = {
         "tta_mode": tta_mode,
+        "blend_mode": blend_mode,
         "folds_evaluated": sorted(by_fold),
         "n_oof_samples": int(len(oof_df)),
         "overall_metrics": overall_metrics,
@@ -679,6 +691,7 @@ def run_test_inference(
     tta_mode: str,
     batch_size: int,
     num_workers: int,
+    blend_mode: str = "arithmetic",
     max_batches: int | None = None,
 ) -> tuple[list[str], np.ndarray, list[str]]:
     """Run blended test-set inference across all provided checkpoints with optional TTA.
@@ -691,6 +704,8 @@ def run_test_inference(
         tta_mode: Deterministic TTA mode applied to every checkpoint.
         batch_size: Test inference batch size.
         num_workers: DataLoader worker count.
+        blend_mode: Ensemble probability blending rule (``'arithmetic'`` or
+            ``'geometric'``).
         max_batches: Optional batch cap for fast local dry runs.
 
     Returns:
@@ -765,7 +780,7 @@ def run_test_inference(
         weights.append(spec["weight"])
 
     assert ref_ids is not None
-    blended_probs = blend_probabilities(probs_list, weights=weights)
+    blended_probs = blend_probabilities(probs_list, weights=weights, mode=blend_mode)
     return ref_ids, blended_probs, full_expected_ids
 
 
@@ -847,6 +862,7 @@ def main(argv: list[str] | None = None) -> None:
                     num_classes=args.num_classes,
                     exclude_val_issues=args.exclude_val_issues,
                     calibrate_temperature=args.calibrate_temperature,
+                    blend_mode=args.blend_mode,
                     max_batches=args.max_batches,
                 )
                 score = compute_score(
@@ -876,6 +892,7 @@ def main(argv: list[str] | None = None) -> None:
                 num_classes=args.num_classes,
                 exclude_val_issues=args.exclude_val_issues,
                 calibrate_temperature=args.calibrate_temperature,
+                blend_mode=args.blend_mode,
                 max_batches=args.max_batches,
             )
 
@@ -933,7 +950,7 @@ def main(argv: list[str] | None = None) -> None:
 
     submission_summary: dict | None = None
     if not args.skip_test:
-        print(f"\n=== Test Inference (TTA={selected_tta}) ===")
+        print(f"\n=== Test Inference (TTA={selected_tta} | blend={args.blend_mode}) ===")
         test_ids, test_probs, full_expected_ids = run_test_inference(
             specs=specs,
             data_dir=args.data_dir,
@@ -942,6 +959,7 @@ def main(argv: list[str] | None = None) -> None:
             tta_mode=selected_tta,
             batch_size=args.batch_size,
             num_workers=args.num_workers,
+            blend_mode=args.blend_mode,
             max_batches=args.max_batches,
         )
 
@@ -978,6 +996,7 @@ def main(argv: list[str] | None = None) -> None:
                 "checkpoints": np.asarray([str(s["path"]) for s in specs], dtype=str),
                 "weights": np.asarray([s["weight"] for s in specs], dtype=np.float32),
                 "tta_mode": np.asarray(selected_tta),
+                "blend_mode": np.asarray(args.blend_mode),
             }
             if args.calibrate_temperature:
                 save_kwargs["temperatures"] = np.asarray(
@@ -995,6 +1014,7 @@ def main(argv: list[str] | None = None) -> None:
         "device": str(device),
         "metadata": run_metadata,
         "selected_tta_mode": selected_tta,
+        "blend_mode": args.blend_mode,
         "calibrate_temperature": bool(args.calibrate_temperature),
         "exclude_val_issues": list(args.exclude_val_issues) if args.exclude_val_issues else [],
         "tta_benchmark_weighted_f1": tta_benchmark,
@@ -1035,6 +1055,7 @@ def main(argv: list[str] | None = None) -> None:
         "config": {
             "checkpoints": [str(s["path"]) for s in specs],
             "weights": [float(s["weight"]) for s in specs],
+            "blend_mode": args.blend_mode,
             "tta_mode": selected_tta,
             "benchmark_tta": bool(args.benchmark_tta),
             "calibrate_temperature": bool(args.calibrate_temperature),
