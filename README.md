@@ -152,8 +152,8 @@ Only the `332` alien intruders are **globally excluded** in `notebooks/eda.ipynb
    - `from_scratch`: random initialization with all stages and BatchNorm active.
    - `transfer_learning`: ImageNet-1K pretrained backbone frozen (`trainable_stages=0`), training only the 10-class head.
    - `fine_tuning`: warm-started from transfer learning (or a saved checkpoint), unfreezing the last `fine_tuned_stages` stages with `freeze_batch_norm=True` by default.
-3. **Training Engine, TTA & Diagnostics (`utils.py`)** — `train_one_epoch()`, `evaluate()`, and `fit()` run CUDA mixed precision (`torch.autocast` + `GradScaler`, auto-disabled on CPU), monitor a configurable metric (`weighted_f1` default, plus `macro_f1` and `accuracy`), step optional LR schedulers, restore best weights on early stopping, and support live notebook curves (`plot_history()`). `predict_proba()` / `evaluate_tta_modes()` run AMP-safe inference with deterministic TTA (`none`, `mirror`, `flips`, `rot90`, `d4`), `save_checkpoint()` / `load_checkpoint()` persist full run metadata, and `record_gradients()` / `plot_gradient_histograms()`, `compare_experiments()`, `plot_experiment_comparison()`, and `top_confusion_pairs()` support notebook diagnostics.
-4. **Configurable CV Training CLI (`scripts/train.py`)** — Runs any backbone in `from_scratch`, `transfer_learning`, `fine_tuning`, or `all` mode across 1 or 5 folds (supporting optional `--pooling gem --gem-p`, `--hypercolumn` / `--hypercolumn-stages`, `--gamma` stretching, `--normalization`, `--augmentation`, quality filtering, and pseudo-labeling) and exports checkpoints (`fold_{f}_{mode}.pt`, `fold_{f}_best.pt`), learning curves, mode comparison tables/plots, `oof_predictions.csv`, and `run_summary.json` into `models/<run_name>/`.
+3. **Training Engine, TTA & Diagnostics (`utils.py`)** — `train_one_epoch()`, `evaluate()`, and `fit()` run CUDA mixed precision (`torch.autocast` + `GradScaler`, auto-disabled on CPU), monitor a configurable metric (`weighted_f1` default, plus `macro_f1` and `accuracy`), step optional LR schedulers, restore best weights on early stopping, and support live notebook curves (`plot_history()`). `predict_proba()` / `evaluate_tta_modes()` run AMP-safe inference with deterministic TTA (`none`, `mirror`, `flips`, `rot90`, `d4`), `save_checkpoint()` / `load_checkpoint()` persist weights alongside full hyperparameters, metrics, history, and runtime `metadata`, `collect_run_metadata()` / `append_experiment_log()` capture git/package/environment provenance into append-only `.jsonl` ledgers, and `record_gradients()` / `plot_gradient_histograms()`, `compare_experiments()`, `plot_experiment_comparison()`, and `top_confusion_pairs()` support notebook diagnostics.
+4. **Configurable CV Training CLI (`scripts/train.py`)** — Sole entrypoint for saving `.pt` model checkpoints. Runs any backbone in `from_scratch`, `transfer_learning`, `fine_tuning`, or `all` mode across 1 or 5 folds (supporting optional `--pooling gem --gem-p`, `--hypercolumn` / `--hypercolumn-stages`, `--gamma` stretching, `--normalization`, `--augmentation`, quality filtering, and pseudo-labeling) and exports checkpoints (`fold_{f}_{mode}.pt`, `fold_{f}_best.pt`, each embedding full architecture/data/optimization hyperparameters plus git and environment `metadata`), per-mode histories (`fold_{f}_{mode}_history.json`), learning curves (`fold_{f}_{mode}_curves.png`), mode comparison tables/plots, `oof_predictions.csv`, and `run_summary.json` into `models/<backbone>/<folds>_<mode>_<timestamp>/` (or `models/<backbone>/<run_name>/`), while appending a timestamped summary record to `models/<backbone>/experiments.jsonl`.
 
 ```bash
 # Example: run all 3 modes on Fold 0 with EfficientNetV2-M
@@ -185,7 +185,18 @@ For interactive experimentation and hyperparameter tuning, three dedicated 9-sec
 - `notebooks/train_efficientnet_v2_m.ipynb` — **EfficientNetV2-M** (`9` feature stages, `52.9M` params, `BATCH_SIZE = 32`, `FINE_TUNED_STAGES = 9`, `FREEZE_BATCH_NORM = True`).
 - `notebooks/train_convnext_base.ipynb` — **ConvNeXt-Base** (`8` feature stages, `87.6M` params, `BATCH_SIZE = 16`, `FINE_TUNED_STAGES = 8`, `FREEZE_BATCH_NORM = False`).
 
-Each notebook centralizes all tunable settings in **Section 2** (`FOLD`, `AUGMENTATION`, `NORMALIZATION`, `GAMMA`, `EXCLUDE_ISSUES`, `EXCLUDE_VAL_ISSUES`, `PSEUDO_LABELS_PATH`, `PSEUDO_WEIGHT`, `LEARNING_RATE`, `FINE_TUNING_LEARNING_RATE`, `BACKBONE_LR_FACTOR`, `DROPOUT_RATE`, `POOLING`, `GEM_P`, `USE_HYPERCOLUMN`, `HYPERCOLUMN_STAGES`, `FINE_TUNED_STAGES`, `METRIC = "weighted_f1"`, `PATIENCE`, `USE_CLASS_WEIGHTS`, `LABEL_SMOOTHING`, `SCHEDULER_TYPE`, `CALIBRATE_TEMPERATURE`, and `MAX_BATCHES`), trains **From Scratch**, **Transfer Learning**, and **Fine-Tuning** with live loss/metric curves and per-stage gradient histograms, saves checkpoints under `models/<backbone>/`, compares all three regimes, and benchmarks deterministic TTA modes (`none`, `mirror`, `flips`, `rot90`, `d4`) alongside per-class recall, optional post-hoc temperature calibration (`fit_temperature()` / `plot_reliability_diagram()`), and top confusion pairs.
+Each notebook centralizes all tunable settings in **Section 2** (`FOLD`, `AUGMENTATION`, `NORMALIZATION`, `GAMMA`, `EXCLUDE_ISSUES`, `EXCLUDE_VAL_ISSUES`, `PSEUDO_LABELS_PATH`, `PSEUDO_WEIGHT`, `LEARNING_RATE`, `FINE_TUNING_LEARNING_RATE`, `BACKBONE_LR_FACTOR`, `DROPOUT_RATE`, `POOLING`, `GEM_P`, `USE_HYPERCOLUMN`, `HYPERCOLUMN_STAGES`, `FINE_TUNED_STAGES`, `TL_CHECKPOINT_PATH`, `METRIC = "weighted_f1"`, `PATIENCE`, `USE_CLASS_WEIGHTS`, `LABEL_SMOOTHING`, `SCHEDULER_TYPE`, `CALIBRATE_TEMPERATURE`, and `MAX_BATCHES`), trains **From Scratch**, **Transfer Learning**, and **Fine-Tuning** with live loss/metric curves and per-stage gradient histograms, compares all three regimes, and benchmarks deterministic TTA modes (`none`, `mirror`, `flips`, `rot90`, `d4`) alongside per-class recall, optional post-hoc temperature calibration (`fit_temperature()` / `plot_reliability_diagram()`), and top confusion pairs. Model `.pt` saving is handled exclusively by `scripts/train.py`; instead of overwriting `.pt` files, each notebook appends complete timestamped JSON records (all hyperparameters, metrics, per-epoch history, validation/TTA/calibration results, and git/environment provenance) to `models/<backbone>/experiments.jsonl`.
+
+### Experiment Tracking & Ledger Inspection
+
+Every CLI training run (`scripts/train.py`), single-backbone evaluation run (`scripts/evaluate.py`), and notebook experimentation run appends a timestamped JSON line to `models/<backbone>/experiments.jsonl` (multi-backbone ensemble evaluations log to `models/ensemble/experiments.jsonl`, overridable via `--experiment-log`). Every entry includes UTC `timestamp`, `source`, full hyperparameters, evaluation metrics, and `metadata` (package version, git SHA/branch/dirty flag, Python/PyTorch/`torchvision`/CUDA/cuDNN versions, GPU model, and OS/CPU). Load and rank past runs in pandas with:
+
+```python
+import pandas as pd
+
+df = pd.read_json("models/convnext_base/experiments.jsonl", lines=True)
+df[["timestamp", "source", "mode", "metrics"]].tail(10)
+```
 
 ---
 
@@ -193,28 +204,31 @@ Each notebook centralizes all tunable settings in **Section 2** (`FOLD`, `AUGMEN
 
 `scripts/evaluate.py` (backed by `load_model_from_checkpoint()`, `blend_probabilities()`, `predict_logits()`, `fit_temperature()`, `apply_temperature()`, `compute_ece()`, `plot_reliability_diagram()`, `plot_confusion_matrix()`, `validate_submission()`, and `export_submission()` in `src/noisy_star_image_classifier/utils.py`) evaluates saved checkpoints and generates strictly validated Kaggle submissions:
 
-1. **Flexible Checkpoint Discovery & Weighting** — Accepts 1 checkpoint (`--checkpoints`), 5 fold checkpoints, or multiple run/notebook directories (`--checkpoint-dirs`, matching `fold_*_best.pt` or falling back to `fold*_fine_tuning.pt`) with optional per-checkpoint or per-directory `--weights`. Each checkpoint is automatically reconstructed and evaluated with its own stored `pooling`, `gem_p`, `use_hypercolumn`, `hypercolumn_stages`, `image_size`, `gamma`, `mean`, and `std`.
+1. **Flexible Checkpoint Discovery & Weighting** — Accepts 1 checkpoint (`--checkpoints`), 5 fold checkpoints, or multiple run directories (`--checkpoint-dirs`, matching `fold_*_best.pt` or falling back to `fold*_fine_tuning.pt`) with optional per-checkpoint or per-directory `--weights`. Each checkpoint is automatically reconstructed and evaluated with its own stored `pooling`, `gem_p`, `use_hypercolumn`, `hypercolumn_stages`, `image_size`, `gamma`, `mean`, and `std`, while `eval_summary.json` records each checkpoint's embedded training hyperparameters and provenance metadata alongside the evaluation run's own `collect_run_metadata()` snapshot and updates the JSONL experiment ledger.
 2. **Leak-Free Out-Of-Fold (OOF) Evaluation** — Evaluates each validation fold strictly with checkpoints trained without that fold, computes global and per-fold **Weighted F1** / Macro F1 / Accuracy, supports `--benchmark-tta` to auto-select the highest-Weighted-F1 TTA symmetry mode (`none`, `mirror`, `flips`, `rot90`, `d4`), and exports `oof_predictions.csv`, raw and normalized confusion matrices (`oof_confusion_matrix.png`, `oof_confusion_matrix_norm.png`), and `oof_top_confusions.csv`.
 3. **Optional Post-Hoc Temperature Scaling (`--calibrate-temperature`)** — Off by default (`T = 1.0`). When enabled, fits one positive scalar temperature `T` per checkpoint strictly on its held-out OOF validation logits via L-BFGS NLL minimization (`fit_temperature()`), logs pre/post NLL and Expected Calibration Error (`compute_ece()`) in `eval_summary.json`, saves `oof_reliability_diagram.png`, and applies the learned temperatures before multi-model probability blending and test inference (useful when blending heterogeneous architectures or un-compressing probabilities from label-smoothed teachers prior to pseudo-labeling).
 4. **Validated Test Inference & Submission Export** — Probability-blends all provided checkpoints across the `14,736` unlabeled `data/test/` images in exact `test_index.csv` order, verifies exact `id,label` header, row count, ID alignment, zero NaNs/duplicates, and integer labels in `0..9` both before and after disk write, logs predicted class distributions, writes `submissions/<run_name>/submission.csv`, and optionally caches `test_probabilities.npz` (`--save-probs`, including learned `temperatures` when calibrated).
 
 ```bash
-# 1. Single checkpoint from a notebook -> first validated Kaggle submission
+# 1. Single checkpoint -> first validated Kaggle submission
 uv run python scripts/evaluate.py \
-  --checkpoints models/densenet161/fold0_fine_tuning.pt \
+  --checkpoints models/densenet161/fold0_fine_tuning_20261217_230512/fold_0_best.pt \
   --tta-mode d4 \
   --run-name densenet161_fold0
 
 # 2. Full 5-fold single-backbone OOF TTA benchmark + submission
 uv run python scripts/evaluate.py \
-  --checkpoint-dirs models/efficientnet_v2_m_5fold \
+  --checkpoint-dirs models/efficientnet_v2_m/folds0-4_fine_tuning_20261217_230512 \
   --benchmark-tta \
   --save-probs \
   --run-name effnetv2m_5fold
 
 # 3. Multi-backbone weighted ensemble with post-hoc temperature calibration
 uv run python scripts/evaluate.py \
-  --checkpoint-dirs models/densenet161_5fold models/efficientnet_v2_m_5fold models/convnext_base_5fold \
+  --checkpoint-dirs \
+    models/densenet161/folds0-4_fine_tuning_20261217_230512 \
+    models/efficientnet_v2_m/folds0-4_fine_tuning_20261217_230512 \
+    models/convnext_base/folds0-4_fine_tuning_20261217_230512 \
   --weights 0.25 0.35 0.40 \
   --tta-mode d4 \
   --calibrate-temperature \

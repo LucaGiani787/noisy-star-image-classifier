@@ -46,11 +46,14 @@ from noisy_star_image_classifier.model import (
 )
 from noisy_star_image_classifier.utils import (
     VALID_METRICS,
+    append_experiment_log,
     apply_plot_style,
+    collect_run_metadata,
     compare_experiments,
     compute_classification_metrics,
     compute_score,
     fit,
+    format_folds_tag,
     get_device,
     load_checkpoint,
     plot_experiment_comparison,
@@ -59,6 +62,7 @@ from noisy_star_image_classifier.utils import (
     print_classification_metrics,
     save_checkpoint,
     set_seed,
+    to_json_safe,
     top_confusion_pairs,
 )
 
@@ -88,7 +92,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-dir", type=Path, default=REPO_ROOT / "data")
     parser.add_argument("--metadata-dir", type=Path, default=None)
     parser.add_argument("--models-dir", type=Path, default=REPO_ROOT / "models")
-    parser.add_argument("--run-name", type=str, default=None)
+    parser.add_argument(
+        "--run-name",
+        type=str,
+        default=None,
+        help="Optional run folder name under models/<backbone>/ (default: <folds>_<mode>_<timestamp>).",
+    )
+    parser.add_argument(
+        "--experiment-log",
+        type=Path,
+        default=None,
+        help="Optional JSONL ledger path (default: models/<backbone>/experiments.jsonl).",
+    )
 
     # Architecture & training regime
     parser.add_argument(
@@ -410,31 +425,87 @@ def _build_mode_model(
     )
 
 
-def _json_safe(obj: object) -> object:
-    """Recursively convert non-JSON-native objects into JSON-serializable equivalents.
-
-    Converts ``Path`` instances to strings, PyTorch tensors to nested lists,
-    and NumPy integer/floating scalars to built-in Python numeric types.
+def _build_checkpoint_config(
+    args: argparse.Namespace,
+    *,
+    mode: str,
+    fold: int,
+    model: StarClassifier,
+    split_info: dict,
+    augmentation: str | list[str],
+    include_tta: bool = False,
+) -> dict[str, object]:
+    """Assemble the complete model, data, and optimization config stored in a checkpoint.
 
     Args:
-        obj: Arbitrary Python object, container, tensor, or path.
+        args: Parsed CLI namespace containing architecture, data, and optimizer settings.
+        mode: Training regime name (``'from_scratch'``, ``'transfer_learning'``,
+            or ``'fine_tuning'``).
+        fold: Zero-based CV fold index.
+        model: Trained ``StarClassifier`` instance.
+        split_info: Split metadata dictionary returned by ``create_fold_dataloaders()``.
+        augmentation: Normalized augmentation preset string or family list.
+        include_tta: Whether to include ``'tta_mode'`` (used for ``fold_{fold}_best.pt``).
 
     Returns:
-        JSON-serializable representation of ``obj``.
+        Self-describing hyperparameter dictionary saved under ``ckpt['config']``.
     """
-    if isinstance(obj, Path):
-        return str(obj)
-    if isinstance(obj, torch.Tensor):
-        return obj.detach().cpu().tolist()
-    if isinstance(obj, (np.integer,)):
-        return int(obj)
-    if isinstance(obj, (np.floating,)):
-        return float(obj)
-    if isinstance(obj, dict):
-        return {str(k): _json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_json_safe(v) for v in obj]
-    return obj
+    is_ft = mode == "fine_tuning"
+    effective_epochs = (args.ft_epochs if args.ft_epochs is not None else args.epochs) if is_ft else args.epochs
+    effective_lr = args.ft_lr if is_ft else args.lr
+    effective_eval_bs = args.eval_batch_size if args.eval_batch_size is not None else args.batch_size
+    cfg: dict[str, object] = {
+        "backbone": args.backbone,
+        "mode": mode,
+        "fold": int(fold),
+        "num_classes": int(args.num_classes),
+        "pretrained": (not args.no_pretrained) if mode != "from_scratch" else False,
+        "dropout": float(args.dropout),
+        "pooling": args.pooling,
+        "gem_p": float(args.gem_p) if args.pooling == "gem" else None,
+        "use_hypercolumn": bool(model.use_hypercolumn),
+        "hypercolumn_stages": (
+            list(model.hypercolumn_stages) if model.hypercolumn_stages is not None else None
+        ),
+        "fine_tuned_stages": args.fine_tuned_stages,
+        "freeze_batch_norm": (not args.no_freeze_bn) if is_ft else False,
+        "image_size": int(args.image_size),
+        "normalization": args.normalization,
+        "gamma": split_info["gamma"],
+        "mean": list(split_info["mean"]),
+        "std": list(split_info["std"]),
+        "exclude_issues": split_info["exclude_issues"],
+        "exclude_val_issues": split_info["exclude_val_issues"],
+        "pseudo_labels_path": split_info["pseudo_labels_path"],
+        "pseudo_min_confidence": split_info["pseudo_min_confidence"],
+        "pseudo_max_per_class": split_info["pseudo_max_per_class"],
+        "pseudo_weight": split_info["pseudo_weight"],
+        "pseudo_confidence_weighting": split_info["pseudo_confidence_weighting"],
+        "n_gold_train": split_info["n_gold_train"],
+        "n_pseudo_train": split_info["n_pseudo_train"],
+        "augmentation": augmentation,
+        "batch_size": int(args.batch_size),
+        "eval_batch_size": int(effective_eval_bs),
+        "optimizer": args.optimizer,
+        "scheduler": args.scheduler,
+        "epochs": int(effective_epochs),
+        "base_epochs": int(args.epochs),
+        "ft_epochs": int(args.ft_epochs) if args.ft_epochs is not None else None,
+        "lr": float(effective_lr),
+        "base_lr": float(args.lr),
+        "ft_lr": float(args.ft_lr),
+        "backbone_lr_factor": float(args.backbone_lr_factor if is_ft else 1.0),
+        "weight_decay": float(args.weight_decay),
+        "label_smoothing": float(args.label_smoothing),
+        "use_class_weights": bool(args.use_class_weights),
+        "patience": int(args.patience),
+        "max_grad_norm": float(args.max_grad_norm) if args.max_grad_norm is not None else None,
+        "metric": args.metric,
+        "seed": int(args.seed),
+    }
+    if include_tta:
+        cfg["tta_mode"] = args.tta_mode
+    return cfg
 
 
 def _modes_to_run(args: argparse.Namespace) -> list[str]:
@@ -462,6 +533,7 @@ def train_fold(
     metadata_dir: Path,
     run_dir: Path,
     device: torch.device,
+    run_metadata: dict[str, object] | None = None,
 ) -> tuple[dict, pd.DataFrame]:
     """Train requested regime(s) on a single CV fold and export fold artifacts.
 
@@ -475,6 +547,7 @@ def train_fold(
         metadata_dir: Directory containing ``folds.csv`` and metadata CSVs.
         run_dir: Output directory where checkpoints, plots, and logs are saved.
         device: Target PyTorch compute device.
+        run_metadata: Optional provenance metadata dictionary embedded in checkpoints.
 
     Returns:
         Tuple ``(fold_summary, oof_df)`` containing per-fold metrics/metadata and
@@ -570,38 +643,15 @@ def train_fold(
         )
 
         # Save per-mode checkpoint, history JSON, and loss/metric curves
-        ckpt_config = {
-            "backbone": args.backbone,
-            "mode": mode,
-            "fold": fold,
-            "num_classes": args.num_classes,
-            "dropout": args.dropout,
-            "pooling": args.pooling,
-            "gem_p": float(args.gem_p) if args.pooling == "gem" else None,
-            "use_hypercolumn": bool(model.use_hypercolumn),
-            "hypercolumn_stages": (
-                list(model.hypercolumn_stages) if model.hypercolumn_stages is not None else None
-            ),
-            "fine_tuned_stages": args.fine_tuned_stages,
-            "freeze_batch_norm": (not args.no_freeze_bn) if is_ft else False,
-            "image_size": args.image_size,
-            "normalization": args.normalization,
-            "gamma": split_info["gamma"],
-            "mean": list(split_info["mean"]),
-            "std": list(split_info["std"]),
-            "exclude_issues": split_info["exclude_issues"],
-            "exclude_val_issues": split_info["exclude_val_issues"],
-            "pseudo_labels_path": split_info["pseudo_labels_path"],
-            "pseudo_min_confidence": split_info["pseudo_min_confidence"],
-            "pseudo_max_per_class": split_info["pseudo_max_per_class"],
-            "pseudo_weight": split_info["pseudo_weight"],
-            "pseudo_confidence_weighting": split_info["pseudo_confidence_weighting"],
-            "n_gold_train": split_info["n_gold_train"],
-            "n_pseudo_train": split_info["n_pseudo_train"],
-            "augmentation": augmentation,
-            "metric": args.metric,
-            "seed": args.seed,
-        }
+        ckpt_config = _build_checkpoint_config(
+            args,
+            mode=mode,
+            fold=fold,
+            model=model,
+            split_info=split_info,
+            augmentation=augmentation,
+            include_tta=False,
+        )
         mode_metrics = {
             f"best_val_{args.metric}": float(history["best_val_score"]),
             "best_epoch": int(history["best_epoch"]),
@@ -614,9 +664,10 @@ def train_fold(
             config=ckpt_config,
             metrics=mode_metrics,
             history=history,
+            metadata=run_metadata,
         )
         (run_dir / f"fold_{fold}_{mode}_history.json").write_text(
-            json.dumps(_json_safe(history), indent=2) + "\n",
+            json.dumps(to_json_safe(history), indent=2) + "\n",
             encoding="utf-8",
         )
         plot_history(
@@ -671,47 +722,22 @@ def train_fold(
     print_classification_metrics(oof_out["labels"], oof_out["preds"])
 
     # Persist the winning model checkpoint under fold_{fold}_best.pt for downstream evaluation
-    best_config = {
-        "backbone": args.backbone,
-        "mode": best_mode,
-        "fold": fold,
-        "num_classes": args.num_classes,
-        "dropout": args.dropout,
-        "pooling": args.pooling,
-        "gem_p": float(args.gem_p) if args.pooling == "gem" else None,
-        "use_hypercolumn": bool(best_model.use_hypercolumn),
-        "hypercolumn_stages": (
-            list(best_model.hypercolumn_stages)
-            if best_model.hypercolumn_stages is not None
-            else None
-        ),
-        "fine_tuned_stages": args.fine_tuned_stages,
-        "freeze_batch_norm": (not args.no_freeze_bn) if best_mode == "fine_tuning" else False,
-        "image_size": args.image_size,
-        "normalization": args.normalization,
-        "gamma": split_info["gamma"],
-        "mean": list(split_info["mean"]),
-        "std": list(split_info["std"]),
-        "exclude_issues": split_info["exclude_issues"],
-        "exclude_val_issues": split_info["exclude_val_issues"],
-        "pseudo_labels_path": split_info["pseudo_labels_path"],
-        "pseudo_min_confidence": split_info["pseudo_min_confidence"],
-        "pseudo_max_per_class": split_info["pseudo_max_per_class"],
-        "pseudo_weight": split_info["pseudo_weight"],
-        "pseudo_confidence_weighting": split_info["pseudo_confidence_weighting"],
-        "n_gold_train": split_info["n_gold_train"],
-        "n_pseudo_train": split_info["n_pseudo_train"],
-        "augmentation": augmentation,
-        "tta_mode": args.tta_mode,
-        "metric": args.metric,
-        "seed": args.seed,
-    }
+    best_config = _build_checkpoint_config(
+        args,
+        mode=best_mode,
+        fold=fold,
+        model=best_model,
+        split_info=split_info,
+        augmentation=augmentation,
+        include_tta=True,
+    )
     save_checkpoint(
         run_dir / f"fold_{fold}_best.pt",
         best_model,
         config=best_config,
         metrics={**oof_metrics, f"oof_{args.metric}": oof_monitored},
         history=histories[best_display],
+        metadata=run_metadata,
     )
 
     oof_df = pd.DataFrame(
@@ -752,8 +778,9 @@ def main(argv: list[str] | None = None) -> None:
         argv: Optional list of CLI argument strings; defaults to ``sys.argv[1:]``.
 
     Returns:
-        None. Writes ``oof_predictions.csv``, ``run_summary.json``, and per-fold
-        checkpoints and plots under ``models/<run_name>/``.
+        None. Writes ``oof_predictions.csv``, ``run_summary.json``, per-fold
+        checkpoints/plots under ``models/<backbone>/<folds>_<mode>_<timestamp>/``,
+        and appends a summary entry to ``models/<backbone>/experiments.jsonl``.
 
     Raises:
         ValueError: If ``--init-checkpoint`` is combined with more than one fold.
@@ -765,12 +792,18 @@ def main(argv: list[str] | None = None) -> None:
     apply_plot_style()
     set_seed(args.seed)
     device = get_device(prefer_cuda=not args.prefer_cpu)
+    run_metadata = collect_run_metadata(device=device, repo_root=REPO_ROOT)
 
     metadata_dir = args.metadata_dir if args.metadata_dir is not None else args.data_dir / "metadata"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_name = args.run_name or f"{args.backbone}_{args.mode}_{timestamp}"
-    run_dir = args.models_dir / run_name
+    folds_tag = format_folds_tag(args.folds)
+    run_name = args.run_name or f"{folds_tag}_{args.mode}_{timestamp}"
+    backbone_dir = args.models_dir / args.backbone
+    run_dir = backbone_dir / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
+    experiment_log_path = (
+        args.experiment_log if args.experiment_log is not None else backbone_dir / "experiments.jsonl"
+    )
 
     print(f"Run directory: {run_dir}")
     print(f"Device: {device} | Backbone: {args.backbone} | Mode: {args.mode} | Folds: {args.folds}")
@@ -785,6 +818,7 @@ def main(argv: list[str] | None = None) -> None:
             metadata_dir=metadata_dir,
             run_dir=run_dir,
             device=device,
+            run_metadata=run_metadata,
         )
         fold_summaries.append(fold_summary)
         oof_tables.append(fold_oof)
@@ -800,17 +834,41 @@ def main(argv: list[str] | None = None) -> None:
     print_classification_metrics(oof_all["label"].to_numpy(), oof_all["pred"].to_numpy())
 
     summary = {
+        "timestamp": run_metadata["timestamp"],
         "run_name": run_name,
+        "backbone": args.backbone,
+        "run_dir": str(run_dir),
         "device": str(device),
-        "args": _json_safe(vars(args)),
+        "metadata": run_metadata,
+        "args": to_json_safe(vars(args)),
         "overall_oof_metrics": overall_metrics,
         "folds": fold_summaries,
     }
     (run_dir / "run_summary.json").write_text(
-        json.dumps(_json_safe(summary), indent=2) + "\n",
+        json.dumps(to_json_safe(summary), indent=2) + "\n",
         encoding="utf-8",
     )
+
+    ledger_record = {
+        "timestamp": run_metadata["timestamp"],
+        "source": "cli_train",
+        "run_name": run_name,
+        "run_dir": str(run_dir),
+        "backbone": args.backbone,
+        "mode": args.mode,
+        "folds": [int(f) for f in args.folds],
+        "dry_run": args.max_batches is not None,
+        "config": to_json_safe(vars(args)),
+        "metrics": overall_metrics,
+        "per_fold_metrics": {
+            str(fs["fold"]): {"best_mode": fs["best_mode"], **fs["oof_metrics"]}
+            for fs in fold_summaries
+        },
+        "metadata": run_metadata,
+    }
+    logged_path = append_experiment_log(experiment_log_path, ledger_record)
     print(f"\nArtifacts saved to {run_dir}")
+    print(f"Experiment ledger updated: {logged_path}")
 
 
 if __name__ == "__main__":
