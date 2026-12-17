@@ -25,6 +25,8 @@ from torch import nn
 
 @dataclass(frozen=True)
 class _BackboneSpec:
+    """Static architecture metadata for a supported torchvision vision backbone."""
+
     builder: Callable[..., nn.Module]
     weights: object
     num_stages: int
