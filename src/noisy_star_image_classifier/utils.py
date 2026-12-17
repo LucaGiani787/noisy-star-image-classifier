@@ -7,14 +7,19 @@ Primary leaderboard metric: weighted F1-score
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import hashlib
+import importlib.metadata
 import io
 import json
 import math
 import os
+import platform
 import random
 import re
+import subprocess
 import time
+import tomllib
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -583,6 +588,8 @@ def extract_efficientnet_embeddings(
     )
 
     class _ImageIdDataset(Dataset):
+        """Lazy image dataset yielding normalized RGB tensors paired with string IDs."""
+
         def __init__(self, sample_ids: list[str]) -> None:
             """Store the ordered image IDs to decode lazily.
 
@@ -2247,15 +2254,18 @@ def save_checkpoint(
     config: dict | None = None,
     metrics: dict | None = None,
     history: dict | None = None,
+    metadata: dict | None = None,
 ) -> Path:
-    """Persist CPU model weights alongside run configuration, metrics, and history.
+    """Persist CPU model weights alongside run configuration, metrics, history, and metadata.
 
     Args:
         path: Output ``.pt`` file path (parent directories are created automatically).
         model: Trained PyTorch model whose ``state_dict`` is saved on CPU.
-        config: Optional dictionary of model/data/normalization hyperparameters.
+        config: Optional dictionary of model/data/training hyperparameters.
         metrics: Optional dictionary of evaluation metrics.
         history: Optional training history dictionary returned by ``fit()``.
+        metadata: Optional dictionary of code-version and runtime environment metadata
+            (e.g., returned by ``collect_run_metadata()``).
 
     Returns:
         Resolved ``Path`` of the saved checkpoint file.
@@ -2268,6 +2278,7 @@ def save_checkpoint(
         "config": dict(config) if config is not None else {},
         "metrics": dict(metrics) if metrics is not None else {},
         "history": dict(history) if history is not None else None,
+        "metadata": dict(metadata) if metadata is not None else {},
     }
     torch.save(payload, out_path)
     return out_path
@@ -2289,13 +2300,23 @@ def load_checkpoint(
 
     Returns:
         Normalized payload dictionary with keys ``state_dict``, ``config``,
-        ``metrics``, and ``history``.
+        ``metrics``, ``history``, and ``metadata``.
     """
     ckpt = torch.load(Path(path), map_location=device, weights_only=False)
     if isinstance(ckpt, dict) and "state_dict" in ckpt:
-        payload = ckpt
+        payload = dict(ckpt)
+        payload.setdefault("config", {})
+        payload.setdefault("metrics", {})
+        payload.setdefault("history", None)
+        payload.setdefault("metadata", {})
     else:
-        payload = {"state_dict": ckpt, "config": {}, "metrics": {}, "history": None}
+        payload = {
+            "state_dict": ckpt,
+            "config": {},
+            "metrics": {},
+            "history": None,
+            "metadata": {},
+        }
 
     if model is not None:
         model.load_state_dict(payload["state_dict"], strict=strict)
@@ -4235,3 +4256,220 @@ def plot_reliability_diagram(
         plt.show()
     else:
         plt.close(fig)
+
+
+def to_json_safe(obj: object) -> object:
+    """Recursively convert paths, tensors, NumPy scalars/arrays, and sets for JSON serialization.
+
+    Args:
+        obj: Arbitrary Python object, container, path, NumPy value, or PyTorch tensor.
+
+    Returns:
+        JSON-serializable Python representation of ``obj``.
+    """
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().tolist()
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): to_json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [to_json_safe(v) for v in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [to_json_safe(v) for v in sorted(obj, key=str)]
+    return obj
+
+
+def _resolve_package_version(repo_root: Path | None = None) -> str | None:
+    """Read the project version string from ``pyproject.toml`` or installed package metadata.
+
+    Args:
+        repo_root: Optional repository root directory containing ``pyproject.toml``.
+
+    Returns:
+        Semantic version string if found, otherwise ``None``.
+    """
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    pyproject_path = root / "pyproject.toml"
+    if pyproject_path.is_file():
+        try:
+            with pyproject_path.open("rb") as fh:
+                data = tomllib.load(fh)
+            version = data.get("project", {}).get("version")
+            if isinstance(version, str) and version.strip():
+                return version.strip()
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+    try:
+        return importlib.metadata.version("noisy-star-image-classifier")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _collect_git_metadata(repo_root: Path | None = None) -> dict[str, object]:
+    """Safely query git commit SHA, branch name, and dirty working-tree status.
+
+    Args:
+        repo_root: Optional repository directory where git commands are executed.
+
+    Returns:
+        Dictionary with keys ``git_sha``, ``git_branch``, and ``git_dirty`` (values
+        default to ``None`` if git or repository metadata is unavailable).
+    """
+    cwd = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+
+    def _run_git(args: list[str]) -> str | None:
+        """Execute a short git subcommand and return stripped stdout or ``None``."""
+        try:
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return None
+
+    sha = _run_git(["rev-parse", "HEAD"])
+    branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+    status_out = _run_git(["status", "--porcelain"])
+    dirty = bool(status_out) if status_out is not None else None
+    return {
+        "git_sha": sha,
+        "git_branch": branch,
+        "git_dirty": dirty,
+    }
+
+
+def collect_run_metadata(
+    device: torch.device | str | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, object]:
+    """Capture UTC timestamp, code version, git state, and runtime hardware/software specs.
+
+    Args:
+        device: Optional active PyTorch compute device recorded for the run.
+        repo_root: Optional repository root directory used for ``pyproject.toml``
+            and git inspection.
+
+    Returns:
+        JSON-serializable provenance dictionary suitable for storing inside checkpoints,
+        summary JSON files, and append-only ``experiments.jsonl`` logs.
+    """
+    try:
+        import torchvision
+
+        torchvision_version: str | None = str(torchvision.__version__)
+    except ImportError:
+        torchvision_version = None
+
+    cuda_available = bool(torch.cuda.is_available())
+    resolved_device = str(device) if device is not None else ("cuda" if cuda_available else "cpu")
+
+    gpu_name: str | None = None
+    gpu_memory_gb: float | None = None
+    if cuda_available:
+        try:
+            dev_idx = (
+                device.index
+                if isinstance(device, torch.device) and device.type == "cuda" and device.index is not None
+                else torch.cuda.current_device()
+            )
+            props = torch.cuda.get_device_properties(dev_idx)
+            gpu_name = str(props.name)
+            gpu_memory_gb = round(float(props.total_memory) / float(1024**3), 2)
+        except Exception:
+            gpu_name = None
+            gpu_memory_gb = None
+
+    cudnn_ver = torch.backends.cudnn.version() if hasattr(torch.backends, "cudnn") else None
+    git_meta = _collect_git_metadata(repo_root=repo_root)
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "package_version": _resolve_package_version(repo_root=repo_root),
+        **git_meta,
+        "python_version": platform.python_version(),
+        "torch_version": str(torch.__version__),
+        "torchvision_version": torchvision_version,
+        "numpy_version": str(np.__version__),
+        "cuda_version": torch.version.cuda,
+        "cudnn_version": int(cudnn_ver) if cudnn_ver is not None else None,
+        "device": resolved_device,
+        "cuda_available": cuda_available,
+        "gpu_name": gpu_name,
+        "gpu_memory_gb": gpu_memory_gb,
+        "os": f"{platform.system()} {platform.release()}",
+        "cpu_count": os.cpu_count(),
+    }
+
+
+def format_folds_tag(folds: Sequence[int]) -> str:
+    """Format a sequence of CV fold indices into a compact filesystem-safe tag.
+
+    Single folds format as ``'fold1'``; contiguous ranges format as ``'folds0-4'``;
+    non-contiguous subsets format as ``'folds0_2_4'``.
+
+    Args:
+        folds: Non-empty sequence of integer fold indices.
+
+    Returns:
+        Compact fold identifier string for run directory names.
+
+    Raises:
+        ValueError: If ``folds`` is empty.
+    """
+    unique_folds = sorted({int(f) for f in folds})
+    if not unique_folds:
+        raise ValueError("format_folds_tag() requires at least one fold index.")
+    if len(unique_folds) == 1:
+        return f"fold{unique_folds[0]}"
+    if unique_folds == list(range(unique_folds[0], unique_folds[-1] + 1)):
+        return f"folds{unique_folds[0]}-{unique_folds[-1]}"
+    return "folds" + "_".join(str(f) for f in unique_folds)
+
+
+def append_experiment_log(
+    log_path: Path | str,
+    record: dict[str, object],
+) -> Path:
+    """Append a single timestamped JSON record to an append-only ``.jsonl`` ledger.
+
+    Ensures parent directories exist and guarantees a top-level UTC ISO-8601
+    ``'timestamp'`` key on every persisted line.
+
+    Args:
+        log_path: Target ``.jsonl`` file path (created if it does not exist).
+        record: Experiment dictionary to serialize as one JSON line.
+
+    Returns:
+        Resolved ``Path`` of the updated JSONL ledger file.
+    """
+    out_path = Path(log_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    entry = dict(record)
+    if not entry.get("timestamp"):
+        meta = entry.get("metadata")
+        if isinstance(meta, dict) and meta.get("timestamp"):
+            entry["timestamp"] = meta["timestamp"]
+        else:
+            entry["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    line = json.dumps(to_json_safe(entry), ensure_ascii=False)
+    with out_path.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+    return out_path
