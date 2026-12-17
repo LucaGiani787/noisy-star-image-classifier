@@ -273,3 +273,19 @@ uv run python scripts/train.py \
   --pseudo-confidence-weighting \
   --run-name convnext_base_5fold_pseudo
 ```
+
+---
+
+## Testing & Continuous Integration
+
+Pull requests targeting `develop` or `main` automatically run the lightweight GitHub Actions workflow in `.github/workflows/ci.yml` without requiring any competition dataset files:
+
+1. **Static Quality & Notebook Checks (`scripts/check_repo_quality.py`)** — Runs on Python `3.13` (standard library only) to verify `py_compile` syntax, strict AST PEP 257 docstrings across `src/` and `scripts/`, notebook JSON/nbformat/syntax/markdown-pairing integrity across `notebooks/*.ipynb`, `pyproject.toml` metadata, and zero emojis in markdown documentation.
+2. **Synthetic Unit & CLI Smoke Tests (`tests/`)** — Runs `pytest -v` (enforcing `error::UserWarning`) on CPU-only PyTorch wheels covering `GammaStretch`, transforms, `StarImageDataset`, all three backbones with GAP/GeM/hypercolumn fusion + Grad-CAM, checkpoint/JSONL tracking round-trips, temperature calibration/ECE, probability blending, submission validation, and CLI `--help` entrypoints.
+
+Run the exact same checks locally before opening a PR:
+
+```bash
+uv run python -W error::UserWarning scripts/check_repo_quality.py
+uv run pytest -v
+```
