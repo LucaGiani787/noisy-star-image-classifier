@@ -1,5 +1,7 @@
 # noisy-star-image-classifier
 
+> **Note:** This repository does not reflect the actual challenge submission; it is intended solely for personal practice and experimentation.
+
 Multi-class image classification of noisy 256×256 astronomical telescope imagery for the **Mission: Flying SPAGHETTI** Kaggle challenge.
 
 ---
