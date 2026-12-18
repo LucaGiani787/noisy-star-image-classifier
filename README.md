@@ -1,5 +1,7 @@
 # noisy-star-image-classifier
 
+> **Note:** This repository does not reflect the actual challenge submission; it is intended solely for personal practice and experimentation.
+
 Multi-class image classification of noisy 256×256 astronomical telescope imagery for the **Mission: Flying SPAGHETTI** Kaggle challenge.
 
 ---
@@ -69,182 +71,40 @@ test_00002,0
 
 - **Data Usage Policy**: All external data sources are strictly prohibited. Work exclusively with the provided competition datasets.
 - **Pre-trained Models**: General-purpose pre-trained models are permitted. Models designed specifically for space imagery are not.
+- **Allowed Architectures**: Only Convolutional Neural Network (CNN) architectures are permitted (no Vision Transformers or non-CNN backbones).
 
 ---
 
 ## Setup
 
-This project uses [`uv`](https://docs.astral.sh/uv/) with Python `>=3.13`:
+Requires Python `>=3.13` and [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
 uv sync
 ```
 
-Place the competition files (`train.csv`, `sample_submission.csv`, `train/`, and `test/`) inside the local `data/` directory.
+Place `train.csv`, `sample_submission.csv`, `train/`, and `test/` inside the local `data/` directory.
 
 ---
 
-## EDA & Data Cleaning
+## Pipeline Overview
 
-Run `notebooks/eda.ipynb` (backed by reusable utilities in `src/noisy_star_image_classifier/utils.py`) to execute the full exploratory analysis, anomaly/duplicate detection, leakage-free CV splitting, and metadata export pipeline:
-
-1. **Integrity & Distribution Analysis** — Verifies `4,328` training and `14,736` test `256 x 256` RGB PNGs, measures the `8.96x` class imbalance (Class 2: `744` vs. Class 4: `83`), and establishes a majority-class dummy baseline (`0.0504` **Weighted F1**).
-2. **Photometric, Color & Spatial Profiling** — Computes dataset-wide RGB statistics (mean `[0.2159, 0.2101, 0.2040]`, std `[0.1798, 0.1688, 0.1605]`), train-vs-test distributions, per-class color profiles, global/per-class mean images, and a statistical outlier gallery.
-3. **Duplicate Detection & Grouping** — Screens exact MD5 hashes (`0` exact duplicates), 64-bit DCT perceptual hashes (pHash), and top-5 EfficientNet-B0 cosine similarity neighbors; verifies candidates under all 8 dihedral (D4) rotations/flips via Pearson pixel correlation (`pix_corr >= 0.98` yields `387` pairs across `237` groups, `553` images, `41` label-conflicting groups).
-4. **Alien Intruder Detection** — Unsupervised 3-cluster K-Means on L2-normalized EfficientNet-B0 embeddings isolates `332` alien intruders (`7.67%`), leaving `3,996` clean star images.
-5. **Cross-Validation & Cleaning Export** — Builds `5` leakage-free `StratifiedGroupKFold` splits keeping duplicate groups isolated within a single fold (`798–801` validation images per fold), computes fold-specific `train_only` photometric/conflict flags without touching validation folds, and exports versioned CSV/JSON metadata (including `folds.csv`, `data_quality.csv`, `global_exclusions.csv`, `data_version.json`, and `eda_summary.json`) to `data/metadata/`.
+1. **EDA, Cleaning & Leakage-Free Splits (`notebooks/eda.ipynb`)** — Removes `332` alien intruders via K-Means on EfficientNet-B0 embeddings (`3,996` clean images), groups `387` D4 near-duplicate pairs (`237` groups), exports 5 `StratifiedGroupKFold` splits (`data/metadata/folds.csv`), and flags `high_noise`, `high_brightness`, and `label_conflict` per fold (`data_quality.csv`) for optional train/validation filtering (`--exclude-issues`, `--exclude-val-issues`).
+2. **CNN Backbones & Optional Enhancements (`src/noisy_star_image_classifier/`)** — Supports three ImageNet-1K CNNs (`densenet161`, `efficientnet_v2_m`, `convnext_base`) across `from_scratch`, `transfer_learning`, and `fine_tuning`. Optional opt-in features include fold-only `"dataset"` normalization, mild luminance-preserving power-law stretching (`--gamma`, e.g. `0.85`), centered log-polar warping (`--log-polar`, linearizing spiral arms with zero default center translation and symmetry-exact angular $D_4$ TTA), learnable GeM pooling (`--pooling gem`), and multi-stage hypercolumn fusion (`--hypercolumn`).
+3. **Training & Experiment Tracking (`scripts/train.py` & `notebooks/train_*.ipynb`)** — `scripts/train.py` is the sole `.pt` checkpoint writer, saving `fold_{k}_{mode}.pt`, `fold_{k}_best.pt` (with full hyperparameters and git/environment `metadata`), histories, curves, `oof_predictions.csv`, and `run_summary.json` under `models/<backbone>/<folds>_<mode>_<timestamp>/`. The three per-backbone notebooks (`train_densenet161.ipynb`, `train_efficientnet_v2_m.ipynb`, `train_convnext_base.ipynb`) are for interactive single-fold exploration and log complete timestamped records to `models/<backbone>/experiments.jsonl` without writing `.pt` files.
+4. **Evaluation, Ensembling & Submissions (`scripts/evaluate.py`)** — Computes leak-free OOF metrics, supports deterministic TTA (`none`, `mirror`, `flips`, `rot90`, `d4`, or `--benchmark-tta`), optional per-checkpoint temperature scaling (`--calibrate-temperature`), and `--blend-mode arithmetic` or `geometric` across heterogeneous CNNs and mixed Cartesian + Log-Polar checkpoints. Writes validated Kaggle submissions (`submissions/<run_name>/submission.csv`), caches `test_probabilities.npz` (`--save-probs`), and logs runs to `models/<backbone>/experiments.jsonl` (or `models/ensemble/experiments.jsonl`).
+5. **Pseudo-Labeling & Error Analysis** — `notebooks/pseudo_labeling.ipynb` blends teacher `test_probabilities.npz` archives (arithmetic or geometric) into versioned `submissions/pseudo_labels/pseudo_v<N>/pseudo_labels.csv` files for train-only sample-weighted student runs (`--pseudo-labels`). `notebooks/error_analysis_explainability.ipynb` audits errors by quality flag, confident mistakes, and Grad-CAM attention maps (Cartesian and Log-Polar).
 
 ---
 
-## Data Loading & Augmentation Pipeline
+## Running the Project
 
-`src/noisy_star_image_classifier/dataset.py` consumes the exported metadata under `data/metadata/` and provides the PyTorch data layer for training, validation, and test inference:
+### 1. Generate Metadata & CV Splits
+Run `notebooks/eda.ipynb` once to populate `data/metadata/` (`folds.csv`, `image_stats.csv`, `data_quality.csv`, `test_index.csv`).
 
-1. **Leakage-Free Fold, Gamma Stretch & Normalization Helpers** — `load_fold_split()` reads `folds.csv` and supports independent train-split filtering (`exclude_issues` via `data_quality.csv`) and leak-free validation-split filtering (`exclude_val_issues`, evaluated strictly with fold-aligned training thresholds from `cleaning_thresholds.csv` + `image_stats.csv`). Optional luminance-preserving power-law stretching (`GammaStretch`, enabled via `gamma` in `get_train_transforms()` / `get_eval_transforms()` / `create_fold_dataloaders()`, off by default) scales RGB channels by the shared intensity factor $s = I^{\gamma - 1}$ to preserve color ratios and clamps to `[0, 1]` before normalization (keep mild, e.g. `0.75–0.90` to brighten faint outer arms or `1.10–1.25` to compress bright cores; avoid aggressive values `< 0.6` or `> 1.5`). `get_normalization_stats()` supports both `"imagenet"` stats and fold-only `"dataset"` RGB stats computed strictly on gold training images via `compute_fold_rgb_stats()` (applying `gamma` first when active).
-2. **Lazy Disk-Backed Dataset (`StarImageDataset`)** — Decodes `256 x 256` RGB PNGs on demand across labeled `(image, label)`, OOF `(image, label, id)`, and unlabeled test `(image, id)` modes without preloading raw image tensors into RAM/VRAM.
-3. **Composable `torchvision.transforms.v2` Pipelines & TTA** — `get_train_transforms()` supports composable atomic families (`geometric`, `photometric`, `erasing`, `cutouts`), shortcuts (`none`, `three_families`, `all`), arbitrary family lists (e.g., `["geometric", "photometric"]`), and optional per-transform overrides. Solid `RandomErasing(value=0.0)` is placed before `Normalize` for `"imagenet"` stats and after `Normalize` for `"dataset"` stats; small random-noise cutouts (`value="random"`) always run after `Normalize`. `get_tta_views()` provides deterministic TTA views up to the full 8-symmetry `d4` dihedral group.
-4. **Reproducible `DataLoader` Factories** — `create_fold_dataloaders()` wires fold splitting, normalization, transforms, seeded shuffling (`_seed_worker` + `torch.Generator`), and training-fold `compute_class_weights()` into `(train_loader, val_loader, split_info)`. `create_test_dataloader()` builds an unshuffled test loader aligned 1-to-1 with `test_index.csv` (`14,736` images).
-
-```python
-from pathlib import Path
-from noisy_star_image_classifier.dataset import create_fold_dataloaders, create_test_dataloader
-
-data_dir = Path("data")
-metadata_dir = data_dir / "metadata"
-
-train_loader, val_loader, split_info = create_fold_dataloaders(
-    data_dir=data_dir,
-    metadata_dir=metadata_dir,
-    fold=0,
-    batch_size=32,
-    augmentation=["geometric", "photometric"],
-    normalization="imagenet",
-    gamma=None,  # optional mild luminance-preserving stretch (e.g., 0.85; avoid aggressive values)
-    exclude_issues=None,  # optionally filter training split: ["high_noise", "high_brightness", "label_conflict"]
-    exclude_val_issues=["high_noise", "high_brightness"],  # optionally filter validation split using training-fold thresholds
-)
-test_loader = create_test_dataloader(
-    data_dir=data_dir,
-    metadata_dir=metadata_dir,
-    mean=split_info["mean"],
-    std=split_info["std"],
-    gamma=split_info["gamma"],
-)
-```
-
-### Cleaning & Exclusion Policy
-
-Only the `332` alien intruders are **globally excluded** in `notebooks/eda.ipynb` before building `folds.csv`. The quality issues — `high_noise` (top 5% per fold, `NOISE_QUANTILE = 0.95`), `high_brightness` (top 5% per fold, `BRIGHTNESS_QUANTILE = 0.95`), and `label_conflict` — are **only flagged** during EDA (`data_quality.csv` and `cleaning_thresholds.csv`). Training and validation splits can then be filtered independently via `exclude_issues` (train split) and `exclude_val_issues` (validation split, evaluated strictly against each fold's training-derived cutoffs — e.g., keeping noisy/bright stars in training as natural regularization while excluding test-absent extremes from validation, or passing `--exclude-val-issues` to `scripts/train.py` and `scripts/evaluate.py`). To adjust the percentile cutoffs, edit `NOISE_QUANTILE` / `BRIGHTNESS_QUANTILE` in Section 12.1 of `notebooks/eda.ipynb` and re-run Sections 12.1–12.2 (`export_cleaned_dataset()`).
-
-> **Avoid double filtering:** Do not remove `high_noise` or `high_brightness` globally before regenerating `folds.csv` while still passing them in `exclude_issues`. Because `build_cleaning_decisions()` flags a relative top-5% quantile of *whatever remains*, combining global removal with `exclude_issues` silently cuts a second 5% slice (and global removal also strips noisy/bright stars from validation, making CV scores optimistic and non-comparable to the `3,996`-image split). If you ever regenerate `folds.csv`, always regenerate `data_quality.csv` alongside it so fold-specific flags stay aligned with the new validation splits.
-
----
-
-## Model Architectures & Training Pipeline
-
-`src/noisy_star_image_classifier/model.py`, `src/noisy_star_image_classifier/utils.py`, and `scripts/train.py` implement the configurable 3-regime modeling and cross-validation pipeline for both interactive per-backbone notebooks and CLI runs:
-
-1. **Supported General-Purpose Backbones (`model.py`)** — `StarClassifier` wraps three general-purpose ImageNet-1K `torchvision` architectures with architecture-safe classifier heads, optional learnable Generalized Mean spatial pooling (`GeM2d`, enabled via `pooling="gem"` and `gem_p >= 1.0`, AMP-safe in float32; defaults to `"gap"`), optional multi-stage hypercolumn feature fusion (`use_hypercolumn=True`, pooling and applying per-stage `LayerNorm` across multiple semantic scales before concatenation; disabled by default), stage-level freezing (`set_trainable_stages`), `.train()` overrides keeping frozen stages and optional `BatchNorm2d` layers in `.eval()`, differential `parameter_groups()`, `stage_layers()`, and probability/logit `Ensemble`:
-   - `densenet161` (`12` feature stages, `26.5M` params; default hypercolumn stages `(6, 8, 11)` → `5,088` fused channels)
-   - `efficientnet_v2_m` (`9` feature stages, `52.9M` params; default hypercolumn stages `(3, 5, 8)` → `1,536` fused channels)
-   - `convnext_base` (`8` feature stages, `87.6M` params; preserves `LayerNorm2d` + `Flatten`; default hypercolumn stages `(3, 5, 7)` → `1,792` fused channels)
-2. **Three Training Regimes (`build_star_model()`)** — Every supported backbone can be trained in three modes:
-   - `from_scratch`: random initialization with all stages and BatchNorm active.
-   - `transfer_learning`: ImageNet-1K pretrained backbone frozen (`trainable_stages=0`), training only the 10-class head.
-   - `fine_tuning`: warm-started from transfer learning (or a saved checkpoint), unfreezing the last `fine_tuned_stages` stages with `freeze_batch_norm=True` by default.
-3. **Training Engine, TTA & Diagnostics (`utils.py`)** — `train_one_epoch()`, `evaluate()`, and `fit()` run CUDA mixed precision (`torch.autocast` + `GradScaler`, auto-disabled on CPU), monitor a configurable metric (`weighted_f1` default, plus `macro_f1` and `accuracy`), step optional LR schedulers, restore best weights on early stopping, and support live notebook curves (`plot_history()`). `predict_proba()` / `evaluate_tta_modes()` run AMP-safe inference with deterministic TTA (`none`, `mirror`, `flips`, `rot90`, `d4`), `save_checkpoint()` / `load_checkpoint()` persist full run metadata, and `record_gradients()` / `plot_gradient_histograms()`, `compare_experiments()`, `plot_experiment_comparison()`, and `top_confusion_pairs()` support notebook diagnostics.
-4. **Configurable CV Training CLI (`scripts/train.py`)** — Runs any backbone in `from_scratch`, `transfer_learning`, `fine_tuning`, or `all` mode across 1 or 5 folds (supporting optional `--pooling gem --gem-p`, `--hypercolumn` / `--hypercolumn-stages`, `--gamma` stretching, `--normalization`, `--augmentation`, quality filtering, and pseudo-labeling) and exports checkpoints (`fold_{f}_{mode}.pt`, `fold_{f}_best.pt`), learning curves, mode comparison tables/plots, `oof_predictions.csv`, and `run_summary.json` into `models/<run_name>/`.
-
+### 2. Train Models (`scripts/train.py`)
 ```bash
-# Example: run all 3 modes on Fold 0 with EfficientNetV2-M
-uv run python scripts/train.py \
-  --backbone efficientnet_v2_m \
-  --mode all \
-  --folds 0 \
-  --epochs 100 \
-  --lr 1e-3 \
-  --ft-lr 1e-5 \
-  --patience 25 \
-  --metric weighted_f1 \
-  --augmentation geometric photometric \
-  --normalization imagenet
-
-# Example: full 5-fold transfer learning -> fine-tuning with ConvNeXt-Base and TTA
-uv run python scripts/train.py \
-  --backbone convnext_base \
-  --mode fine_tuning \
-  --folds 0 1 2 3 4 \
-  --tta-mode d4
-```
-
-### Per-Backbone Training Notebooks
-
-For interactive experimentation and hyperparameter tuning, three dedicated 9-section notebooks import the shared package utilities without duplicating training code:
-
-- `notebooks/train_densenet161.ipynb` — **DenseNet-161** (`12` feature stages, `26.5M` params, `BATCH_SIZE = 32`, `FINE_TUNED_STAGES = 12`, `FREEZE_BATCH_NORM = True`).
-- `notebooks/train_efficientnet_v2_m.ipynb` — **EfficientNetV2-M** (`9` feature stages, `52.9M` params, `BATCH_SIZE = 32`, `FINE_TUNED_STAGES = 9`, `FREEZE_BATCH_NORM = True`).
-- `notebooks/train_convnext_base.ipynb` — **ConvNeXt-Base** (`8` feature stages, `87.6M` params, `BATCH_SIZE = 16`, `FINE_TUNED_STAGES = 8`, `FREEZE_BATCH_NORM = False`).
-
-Each notebook centralizes all tunable settings in **Section 2** (`FOLD`, `AUGMENTATION`, `NORMALIZATION`, `GAMMA`, `EXCLUDE_ISSUES`, `EXCLUDE_VAL_ISSUES`, `PSEUDO_LABELS_PATH`, `PSEUDO_WEIGHT`, `LEARNING_RATE`, `FINE_TUNING_LEARNING_RATE`, `BACKBONE_LR_FACTOR`, `DROPOUT_RATE`, `POOLING`, `GEM_P`, `USE_HYPERCOLUMN`, `HYPERCOLUMN_STAGES`, `FINE_TUNED_STAGES`, `METRIC = "weighted_f1"`, `PATIENCE`, `USE_CLASS_WEIGHTS`, `LABEL_SMOOTHING`, `SCHEDULER_TYPE`, `CALIBRATE_TEMPERATURE`, and `MAX_BATCHES`), trains **From Scratch**, **Transfer Learning**, and **Fine-Tuning** with live loss/metric curves and per-stage gradient histograms, saves checkpoints under `models/<backbone>/`, compares all three regimes, and benchmarks deterministic TTA modes (`none`, `mirror`, `flips`, `rot90`, `d4`) alongside per-class recall, optional post-hoc temperature calibration (`fit_temperature()` / `plot_reliability_diagram()`), and top confusion pairs.
-
----
-
-## Evaluation, Ensembling & Kaggle Submission
-
-`scripts/evaluate.py` (backed by `load_model_from_checkpoint()`, `blend_probabilities()`, `predict_logits()`, `fit_temperature()`, `apply_temperature()`, `compute_ece()`, `plot_reliability_diagram()`, `plot_confusion_matrix()`, `validate_submission()`, and `export_submission()` in `src/noisy_star_image_classifier/utils.py`) evaluates saved checkpoints and generates strictly validated Kaggle submissions:
-
-1. **Flexible Checkpoint Discovery & Weighting** — Accepts 1 checkpoint (`--checkpoints`), 5 fold checkpoints, or multiple run/notebook directories (`--checkpoint-dirs`, matching `fold_*_best.pt` or falling back to `fold*_fine_tuning.pt`) with optional per-checkpoint or per-directory `--weights`. Each checkpoint is automatically reconstructed and evaluated with its own stored `pooling`, `gem_p`, `use_hypercolumn`, `hypercolumn_stages`, `image_size`, `gamma`, `mean`, and `std`.
-2. **Leak-Free Out-Of-Fold (OOF) Evaluation** — Evaluates each validation fold strictly with checkpoints trained without that fold, computes global and per-fold **Weighted F1** / Macro F1 / Accuracy, supports `--benchmark-tta` to auto-select the highest-Weighted-F1 TTA symmetry mode (`none`, `mirror`, `flips`, `rot90`, `d4`), and exports `oof_predictions.csv`, raw and normalized confusion matrices (`oof_confusion_matrix.png`, `oof_confusion_matrix_norm.png`), and `oof_top_confusions.csv`.
-3. **Optional Post-Hoc Temperature Scaling (`--calibrate-temperature`)** — Off by default (`T = 1.0`). When enabled, fits one positive scalar temperature `T` per checkpoint strictly on its held-out OOF validation logits via L-BFGS NLL minimization (`fit_temperature()`), logs pre/post NLL and Expected Calibration Error (`compute_ece()`) in `eval_summary.json`, saves `oof_reliability_diagram.png`, and applies the learned temperatures before multi-model probability blending and test inference (useful when blending heterogeneous architectures or un-compressing probabilities from label-smoothed teachers prior to pseudo-labeling).
-4. **Validated Test Inference & Submission Export** — Probability-blends all provided checkpoints across the `14,736` unlabeled `data/test/` images in exact `test_index.csv` order, verifies exact `id,label` header, row count, ID alignment, zero NaNs/duplicates, and integer labels in `0..9` both before and after disk write, logs predicted class distributions, writes `submissions/<run_name>/submission.csv`, and optionally caches `test_probabilities.npz` (`--save-probs`, including learned `temperatures` when calibrated).
-
-```bash
-# 1. Single checkpoint from a notebook -> first validated Kaggle submission
-uv run python scripts/evaluate.py \
-  --checkpoints models/densenet161/fold0_fine_tuning.pt \
-  --tta-mode d4 \
-  --run-name densenet161_fold0
-
-# 2. Full 5-fold single-backbone OOF TTA benchmark + submission
-uv run python scripts/evaluate.py \
-  --checkpoint-dirs models/efficientnet_v2_m_5fold \
-  --benchmark-tta \
-  --save-probs \
-  --run-name effnetv2m_5fold
-
-# 3. Multi-backbone weighted ensemble with post-hoc temperature calibration
-uv run python scripts/evaluate.py \
-  --checkpoint-dirs models/densenet161_5fold models/efficientnet_v2_m_5fold models/convnext_base_5fold \
-  --weights 0.25 0.35 0.40 \
-  --tta-mode d4 \
-  --calibrate-temperature \
-  --save-probs \
-  --run-name ensemble_3backbones
-```
-
----
-
-## Error Analysis & Explainability
-
-`notebooks/error_analysis_explainability.ipynb` (backed by reusable diagnostics in `src/noisy_star_image_classifier/utils.py`) audits trained checkpoints (`densenet161`, `efficientnet_v2_m`, `convnext_base`) and OOF predictions across four diagnostic stages:
-
-1. **OOF Error Profiling & Quality-Stratified Breakdown** — Loads any saved checkpoint (or precomputed `oof_predictions.csv`), reports Accuracy, Macro F1, leaderboard **Weighted F1**, raw/normalized confusion matrices, per-class recall, and top-10 confusion pairs, and slices performance via `summarize_errors_by_quality()` across `clean (unflagged)`, `high_noise`, `high_brightness`, and `label_conflict` subsets using fold-aligned training thresholds without leakage.
-2. **Most Confident Mistakes Inspector** — `find_most_confident_mistakes()` ranks misclassified OOF predictions by highest predicted-class confidence (`pred_confidence`, `true_confidence`, `confidence_margin`) enriched with photometric and quality flags, and `plot_most_confident_mistakes()` renders an annotated visual gallery to spot likely label conflicts or artifact-driven errors.
-3. **Class-Specific & Multi-Stage Grad-CAM** — `grad_cam()` (cloned activations + tensor gradient hooks, safe on frozen transfer-learning backbones and in-place activations across all three architectures) and `show_cam_overlays()` compare **Predicted-Class** vs. **True-Class** spatial attention on correct predictions and mistakes, and trace attention progression across semantic stages (`default_gradcam_layers()`).
-4. **Attention Contours & Spatial Shift Check** — `plot_attention_masks()` highlights thresholded attention contours (`>= 0.5`) over star images, and horizontal spatial-shift Grad-CAM overlays (`-48 px`, `0 px`, `+48 px`) verify that the network tracks the astronomical object rather than static frame borders or background noise.
-
----
-
-## Semi-Supervised Pseudo-Labeling (Optional)
-
-Pseudo-labeling leverages the competition's `14,736` unlabeled test images (`data/test/`, zero external data) to expand training splits while keeping validation strictly anchored on labeled images. The feature is **disabled by default** (`pseudo_labels_path=None`) across all data loaders, CLI scripts, and notebooks:
-
-1. **Teacher Blending, Visual QA & Export (`notebooks/pseudo_labeling.ipynb`)** — Uses `load_test_probabilities()`, `align_teacher_archives()`, `build_pseudo_labels()`, and `plot_pseudo_label_summary()` in `src/noisy_star_image_classifier/utils.py` to blend one or more cached `test_probabilities.npz` archives (exported by `scripts/evaluate.py --save-probs`, displaying learned teacher temperatures when `--calibrate-temperature` was enabled), sweep confidence thresholds (`0.80`–`0.99`), enforce optional top-1/top-2 margin, multi-teacher agreement, and per-class caps (`MAX_PER_CLASS`), visually inspect accepted per-class grids and borderline rejected test images, and write a verified `pseudo_labels.csv` alongside `pseudo_label_summary.json` and `pseudo_label_summary.png` under `submissions/pseudo_labels/<run_name>/`.
-2. **Train-Only Merging & Leakage Safeguards (`dataset.py`)** — `load_pseudo_labels()`, `load_fold_split()`, and `create_fold_dataloaders()` validate all pseudo-label IDs against `test_index.csv`, merge pseudo-labeled test rows strictly into `train_df` (never `val_df`, supporting an optional `fold` column for per-fold teachers), and fit `"dataset"` RGB normalization statistics exclusively on gold labeled training stars.
-3. **Sample-Weighted Semi-Supervised Loss (`dataset.py`, `utils.py`, `scripts/train.py`, `notebooks/train_*.ipynb`)** — `StarImageDataset(..., return_weight=True)` and `_compute_weighted_loss()` assign weight `1.0` to gold labeled images and `pseudo_weight` (default `0.5`, optionally scaled by teacher confidence via `--pseudo-confidence-weighting` / `PSEUDO_CONFIDENCE_WEIGHTING = True`) to pseudo-labeled samples while preserving class weights and label smoothing.
-
-```bash
-# Example: 5-fold ConvNeXt-Base student training with confidence-weighted pseudo-labels
+# 5-fold ConvNeXt-Base (transfer learning -> fine-tuning) with D4 TTA
 uv run python scripts/train.py \
   --backbone convnext_base \
   --mode fine_tuning \
@@ -252,10 +112,64 @@ uv run python scripts/train.py \
   --normalization dataset \
   --augmentation all \
   --label-smoothing 0.1 \
-  --max-grad-norm 1.0 \
-  --exclude-val-issues high_noise high_brightness \
+  --tta-mode d4
+
+# Optional: Log-Polar or pseudo-labeled student training
+uv run python scripts/train.py \
+  --backbone convnext_base \
+  --mode fine_tuning \
+  --folds 0 1 2 3 4 \
+  --log-polar \
   --pseudo-labels submissions/pseudo_labels/pseudo_v1/pseudo_labels.csv \
   --pseudo-weight 0.5 \
-  --pseudo-confidence-weighting \
-  --run-name convnext_base_5fold_pseudo
+  --tta-mode d4
 ```
+
+### 3. Evaluate, Ensemble & Export Submission (`scripts/evaluate.py`)
+```bash
+# Single-backbone 5-fold evaluation + cached test probabilities
+uv run python scripts/evaluate.py \
+  --checkpoint-dirs models/convnext_base/folds0-4_fine_tuning_20261217_230512 \
+  --benchmark-tta \
+  --save-probs \
+  --run-name convnext_base_5fold
+
+# Multi-backbone + Log-Polar geometric-mean ensemble with temperature calibration
+uv run python scripts/evaluate.py \
+  --checkpoint-dirs \
+    models/densenet161/folds0-4_fine_tuning_20261217_230512 \
+    models/efficientnet_v2_m/folds0-4_fine_tuning_20261217_230512 \
+    models/convnext_base/folds0-4_fine_tuning_20261217_230512 \
+    models/convnext_base/folds0-4_fine_tuning_logpolar \
+  --weights 0.20 0.25 0.35 0.20 \
+  --blend-mode geometric \
+  --tta-mode d4 \
+  --calibrate-temperature \
+  --save-probs \
+  --run-name ensemble_3backbones_logpolar
+```
+
+### 4. Inspect Experiment Ledgers
+```python
+import pandas as pd
+
+df = pd.read_json("models/convnext_base/experiments.jsonl", lines=True)
+df[["timestamp", "source", "mode", "metrics"]].tail(10)
+```
+
+---
+
+## Testing & CI
+
+Pull requests to `develop` or `main` automatically run `.github/workflows/ci.yml` (zero dataset required): static syntax/PEP 257/notebook checks (`scripts/check_repo_quality.py`) followed by synthetic CPU unit and CLI smoke tests (`tests/`). Run both locally with:
+
+```bash
+uv run python -W error::UserWarning scripts/check_repo_quality.py
+uv run pytest -v
+```
+
+---
+
+## Acknowledgments
+
+This project was developed in collaboration with Alessandro Barbacetto and Luigi Cirillo up to the original challenge submission deadline, with subsequent experiments and pipeline refinements carried out independently by the author. Because additional experiments were conducted after the deadline, quantitative results reported in `report.pdf` may differ from those of the official challenge submission; nevertheless, the underlying methodology and ideas reflect those conceived and implemented throughout the entire challenge period. Full credit is extended to Alessandro Barbacetto and Luigi Cirillo for their foundational contributions and the shared experimental ideas that guided this work.

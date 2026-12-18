@@ -7,14 +7,19 @@ Primary leaderboard metric: weighted F1-score
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import hashlib
+import importlib.metadata
 import io
 import json
 import math
 import os
+import platform
 import random
 import re
+import subprocess
 import time
+import tomllib
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -47,6 +52,7 @@ PALETTE: list[str] = [
 IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 VALID_METRICS: tuple[str, ...] = ("weighted_f1", "macro_f1", "accuracy")
+VALID_BLEND_MODES: tuple[str, ...] = ("arithmetic", "geometric")
 METRIC_LABELS: dict[str, str] = {
     "loss": "Loss",
     "weighted_f1": "F1 score (weighted)",
@@ -583,6 +589,8 @@ def extract_efficientnet_embeddings(
     )
 
     class _ImageIdDataset(Dataset):
+        """Lazy image dataset yielding normalized RGB tensors paired with string IDs."""
+
         def __init__(self, sample_ids: list[str]) -> None:
             """Store the ordered image IDs to decode lazily.
 
@@ -2033,6 +2041,7 @@ def predict_logits(
     device: torch.device,
     tta_mode: str = "none",
     max_batches: int | None = None,
+    log_polar: bool = False,
 ) -> dict[str, np.ndarray | list[str] | None]:
     """Run inference collecting raw class logits (averaged across optional TTA views).
 
@@ -2042,6 +2051,7 @@ def predict_logits(
         device: Active PyTorch compute device.
         tta_mode: Deterministic TTA symmetry mode forwarded to ``get_tta_views()``.
         max_batches: Optional batch cap for fast smoke tests.
+        log_polar: If True, use symmetry-exact log-polar TTA views along ``dim=-2``.
 
     Returns:
         Dictionary containing ``'logits'`` (``(N, C)`` float32), ``'probs'``
@@ -2068,7 +2078,7 @@ def predict_logits(
             x, y, ids = _unpack_inference_batch(batch)
             x = x.to(device, non_blocking=non_blocking)
 
-            views = get_tta_views(x, mode=tta_mode)
+            views = get_tta_views(x, mode=tta_mode, log_polar=log_polar)
             view_logits = [model(view).float() for view in views]
             mean_logits = torch.stack(view_logits, dim=0).mean(dim=0)
             all_logits.append(mean_logits.cpu())
@@ -2104,6 +2114,7 @@ def predict_proba(
     tta_mode: str = "none",
     max_batches: int | None = None,
     temperature: float = 1.0,
+    log_polar: bool = False,
 ) -> dict[str, np.ndarray | list[str] | None]:
     """Run inference (with optional deterministic TTA and temperature scaling) on a DataLoader.
 
@@ -2120,6 +2131,7 @@ def predict_proba(
         tta_mode: Deterministic TTA symmetry mode forwarded to ``get_tta_views()``.
         max_batches: Optional batch cap for smoke tests.
         temperature: Positive softmax temperature divisor (default ``1.0``).
+        log_polar: If True, use symmetry-exact log-polar TTA views along ``dim=-2``.
 
     Returns:
         Dictionary of ``probs``, ``preds``, ``labels``, and ``ids``.
@@ -2154,7 +2166,7 @@ def predict_proba(
             x, y, ids = _unpack_inference_batch(batch)
             x = x.to(device, non_blocking=non_blocking)
 
-            views = get_tta_views(x, mode=tta_mode)
+            views = get_tta_views(x, mode=tta_mode, log_polar=log_polar)
             view_probs: list[torch.Tensor] = []
             for view in views:
                 if has_proba_method:
@@ -2191,6 +2203,7 @@ def predict(
     device: torch.device,
     tta_mode: str = "none",
     max_batches: int | None = None,
+    log_polar: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ground-truth and predicted class labels for a labeled DataLoader.
 
@@ -2200,6 +2213,7 @@ def predict(
         device: Target compute device.
         tta_mode: Deterministic TTA preset forwarded to ``predict_proba()``.
         max_batches: Optional batch cap for dry runs.
+        log_polar: If True, use symmetry-exact log-polar TTA views along ``dim=-2``.
 
     Returns:
         Tuple ``(y_true, y_pred)`` of 1D int64 NumPy arrays.
@@ -2207,7 +2221,14 @@ def predict(
     Raises:
         ValueError: If ``loader`` does not yield ground-truth labels.
     """
-    result = predict_proba(model, loader, device, tta_mode=tta_mode, max_batches=max_batches)
+    result = predict_proba(
+        model,
+        loader,
+        device,
+        tta_mode=tta_mode,
+        max_batches=max_batches,
+        log_polar=log_polar,
+    )
     if result["labels"] is None:
         raise ValueError("predict() requires a labeled DataLoader; use predict_proba() for unlabeled test data.")
     return result["labels"], result["preds"]
@@ -2220,6 +2241,7 @@ def evaluate_tta_modes(
     modes: Sequence[str] = ("none", "mirror", "flips", "rot90", "d4"),
     metric: str = "weighted_f1",
     max_batches: int | None = None,
+    log_polar: bool = False,
 ) -> pd.Series:
     """Benchmark deterministic TTA presets on a labeled validation DataLoader.
 
@@ -2230,13 +2252,21 @@ def evaluate_tta_modes(
         modes: Sequence of TTA preset names in ``VALID_TTA_MODES``.
         metric: Monitored evaluation score key in ``VALID_METRICS``.
         max_batches: Optional batch cap for quick tests.
+        log_polar: If True, evaluate symmetry-exact log-polar TTA views.
 
     Returns:
         ``pd.Series`` indexed by TTA mode containing validation scores.
     """
     scores: dict[str, float] = {}
     for mode in modes:
-        y_true, y_pred = predict(model, loader, device, tta_mode=mode, max_batches=max_batches)
+        y_true, y_pred = predict(
+            model,
+            loader,
+            device,
+            tta_mode=mode,
+            max_batches=max_batches,
+            log_polar=log_polar,
+        )
         scores[mode] = compute_score(y_true, y_pred, metric=metric)
     return pd.Series(scores, name=f"Validation {METRIC_LABELS.get(metric, metric)}")
 
@@ -2247,15 +2277,18 @@ def save_checkpoint(
     config: dict | None = None,
     metrics: dict | None = None,
     history: dict | None = None,
+    metadata: dict | None = None,
 ) -> Path:
-    """Persist CPU model weights alongside run configuration, metrics, and history.
+    """Persist CPU model weights alongside run configuration, metrics, history, and metadata.
 
     Args:
         path: Output ``.pt`` file path (parent directories are created automatically).
         model: Trained PyTorch model whose ``state_dict`` is saved on CPU.
-        config: Optional dictionary of model/data/normalization hyperparameters.
+        config: Optional dictionary of model/data/training hyperparameters.
         metrics: Optional dictionary of evaluation metrics.
         history: Optional training history dictionary returned by ``fit()``.
+        metadata: Optional dictionary of code-version and runtime environment metadata
+            (e.g., returned by ``collect_run_metadata()``).
 
     Returns:
         Resolved ``Path`` of the saved checkpoint file.
@@ -2268,6 +2301,7 @@ def save_checkpoint(
         "config": dict(config) if config is not None else {},
         "metrics": dict(metrics) if metrics is not None else {},
         "history": dict(history) if history is not None else None,
+        "metadata": dict(metadata) if metadata is not None else {},
     }
     torch.save(payload, out_path)
     return out_path
@@ -2289,13 +2323,23 @@ def load_checkpoint(
 
     Returns:
         Normalized payload dictionary with keys ``state_dict``, ``config``,
-        ``metrics``, and ``history``.
+        ``metrics``, ``history``, and ``metadata``.
     """
     ckpt = torch.load(Path(path), map_location=device, weights_only=False)
     if isinstance(ckpt, dict) and "state_dict" in ckpt:
-        payload = ckpt
+        payload = dict(ckpt)
+        payload.setdefault("config", {})
+        payload.setdefault("metrics", {})
+        payload.setdefault("history", None)
+        payload.setdefault("metadata", {})
     else:
-        payload = {"state_dict": ckpt, "config": {}, "metrics": {}, "history": None}
+        payload = {
+            "state_dict": ckpt,
+            "config": {},
+            "metrics": {},
+            "history": None,
+            "metadata": {},
+        }
 
     if model is not None:
         model.load_state_dict(payload["state_dict"], strict=strict)
@@ -2685,21 +2729,40 @@ def load_model_from_checkpoint(
 def blend_probabilities(
     prob_arrays: Sequence[np.ndarray],
     weights: Sequence[float] | None = None,
+    mode: str = "arithmetic",
+    eps: float = 1e-12,
 ) -> np.ndarray:
-    """Compute a normalized weighted average across multiple probability matrices.
+    """Blend multiple probability matrices via weighted arithmetic or geometric mean.
+
+    When ``mode == 'arithmetic'`` (default), returns the weighted linear average
+    ``sum_m w_m * p_m``. When ``mode == 'geometric'``, computes the weighted
+    geometric mean (log-opinion pool) in log space with numerical stabilization
+    and re-normalizes every row so class probabilities sum to ``1.0``.
 
     Args:
         prob_arrays: Non-empty sequence of float arrays with identical shape ``(N, C)``.
         weights: Optional sequence of non-negative weights (strictly positive sum)
-            aligned with ``prob_arrays``; defaults to uniform averaging.
+            aligned with ``prob_arrays``; defaults to uniform weighting.
+        mode: Blending strategy in ``VALID_BLEND_MODES`` (``'arithmetic'`` or
+            ``'geometric'``).
+        eps: Positive lower probability floor used to guard ``log(0)`` under
+            ``mode == 'geometric'``.
 
     Returns:
         Blended float32 probability array of shape ``(N, C)``.
 
     Raises:
-        ValueError: If ``prob_arrays`` is empty, shapes mismatch, values are non-finite,
-            or ``weights`` are invalid.
+        ValueError: If ``prob_arrays`` is empty, shapes mismatch, values are non-finite
+            (or negative under geometric mode), ``mode``/``eps`` are invalid, or
+            ``weights`` are invalid.
     """
+    if mode not in VALID_BLEND_MODES:
+        raise ValueError(
+            f"Unknown blend mode {mode!r}. Valid choices: {list(VALID_BLEND_MODES)}."
+        )
+    eps_val = float(eps)
+    if not math.isfinite(eps_val) or eps_val <= 0.0:
+        raise ValueError(f"eps must be finite and > 0.0; got {eps!r}.")
     if not prob_arrays:
         raise ValueError("blend_probabilities() requires at least one probability matrix.")
 
@@ -2714,6 +2777,8 @@ def blend_probabilities(
             )
         if not np.isfinite(arr).all():
             raise ValueError(f"Probability array {idx} contains NaN or infinite values.")
+        if mode == "geometric" and (arr < 0.0).any():
+            raise ValueError(f"Probability array {idx} contains negative values invalid for geometric blending.")
 
     if weights is None:
         norm_weights = np.full(len(arrays), 1.0 / len(arrays), dtype=np.float64)
@@ -2727,9 +2792,21 @@ def blend_probabilities(
             raise ValueError("Ensemble weights must be finite, non-negative, and sum to > 0.")
         norm_weights = w / w.sum()
 
-    blended = np.zeros(ref_shape, dtype=np.float64)
+    if mode == "arithmetic":
+        blended = np.zeros(ref_shape, dtype=np.float64)
+        for arr, weight in zip(arrays, norm_weights):
+            blended += arr * weight
+        return blended.astype(np.float32)
+
+    # Numerically stabilized weighted geometric mean (log-opinion pool)
+    log_blend = np.zeros(ref_shape, dtype=np.float64)
     for arr, weight in zip(arrays, norm_weights):
-        blended += arr * weight
+        if weight > 0.0:
+            log_blend += weight * np.log(np.clip(arr, eps_val, None))
+    log_blend -= log_blend.max(axis=1, keepdims=True)
+    unnorm = np.exp(log_blend)
+    row_sums = unnorm.sum(axis=1, keepdims=True)
+    blended = unnorm / np.clip(row_sums, eps_val, None)
     return blended.astype(np.float32)
 
 
@@ -3571,6 +3648,7 @@ def load_test_probabilities(path: Path | str) -> dict:
         checkpoints = [str(item) for item in data["checkpoints"].tolist()] if "checkpoints" in data else []
         weights = [float(item) for item in data["weights"].tolist()] if "weights" in data else []
         tta_mode = str(data["tta_mode"].item()) if "tta_mode" in data else None
+        blend_mode = str(data["blend_mode"].item()) if "blend_mode" in data else None
         temperatures = (
             [float(item) for item in data["temperatures"].tolist()]
             if "temperatures" in data
@@ -3596,6 +3674,7 @@ def load_test_probabilities(path: Path | str) -> dict:
         "checkpoints": checkpoints,
         "weights": weights,
         "tta_mode": tta_mode,
+        "blend_mode": blend_mode,
         "temperatures": temperatures,
         "path": str(npz_path),
     }
@@ -3660,14 +3739,16 @@ def build_pseudo_labels(
     max_per_class: int | None = None,
     split: str = "test",
     expected_ids: Sequence[str] | None = None,
+    blend_mode: str = "arithmetic",
 ) -> tuple[pd.DataFrame, dict]:
     """Filter blended teacher test probabilities into high-confidence pseudo-labels.
 
-    Averages one or more teacher probability matrices via ``blend_probabilities()``
-    and retains samples whose top-1 probability meets ``min_confidence``, whose
-    top-1 minus top-2 gap meets ``min_margin``, and (optionally) whose individual
-    teachers all agree on the predicted class. Optionally caps accepted samples
-    per class by descending confidence to preserve class balance.
+    Blends one or more teacher probability matrices via ``blend_probabilities()``
+    (supporting ``'arithmetic'`` and ``'geometric'`` weighting) and retains samples
+    whose top-1 probability meets ``min_confidence``, whose top-1 minus top-2 gap
+    meets ``min_margin``, and (optionally) whose individual teachers all agree on
+    the predicted class. Optionally caps accepted samples per class by descending
+    confidence to preserve class balance.
 
     Args:
         probs_list: Non-empty sequence of aligned ``(N, C)`` teacher probability matrices.
@@ -3682,6 +3763,8 @@ def build_pseudo_labels(
         split: Subdirectory name under ``data_dir`` used to construct ``relative_path``.
         expected_ids: Optional set/sequence of valid competition test IDs; raises
             ``ValueError`` if any ID in ``ids`` is not a valid member.
+        blend_mode: Probability blending mode in ``VALID_BLEND_MODES`` (default
+            ``'arithmetic'``).
 
     Returns:
         Tuple ``(pseudo_df, summary)`` where ``pseudo_df`` has columns
@@ -3690,7 +3773,7 @@ def build_pseudo_labels(
         rates, confidence sweep counts, and per-class breakdowns.
 
     Raises:
-        ValueError: If thresholds, caps, IDs, or probability matrices are invalid.
+        ValueError: If thresholds, caps, IDs, blend mode, or probability matrices are invalid.
     """
     if not 0.0 < min_confidence <= 1.0:
         raise ValueError(f"min_confidence must lie in (0.0, 1.0]; got {min_confidence}.")
@@ -3711,7 +3794,7 @@ def build_pseudo_labels(
                 f"Found {len(unknown_ids)} unexpected ID(s) outside expected_ids (e.g. {sample_bad})."
             )
 
-    blended = blend_probabilities(probs_list, weights=weights)
+    blended = blend_probabilities(probs_list, weights=weights, mode=blend_mode)
     n_samples, num_classes = blended.shape
     if len(id_list) != n_samples:
         raise ValueError(
@@ -3788,6 +3871,7 @@ def build_pseudo_labels(
         "n_accepted": n_accepted,
         "acceptance_rate_pct": round(100.0 * n_accepted / max(n_samples, 1), 2),
         "n_teachers": int(n_teachers),
+        "blend_mode": blend_mode,
         "num_classes": int(num_classes),
         "min_confidence": float(min_confidence),
         "min_margin": float(min_margin),
@@ -4235,3 +4319,220 @@ def plot_reliability_diagram(
         plt.show()
     else:
         plt.close(fig)
+
+
+def to_json_safe(obj: object) -> object:
+    """Recursively convert paths, tensors, NumPy scalars/arrays, and sets for JSON serialization.
+
+    Args:
+        obj: Arbitrary Python object, container, path, NumPy value, or PyTorch tensor.
+
+    Returns:
+        JSON-serializable Python representation of ``obj``.
+    """
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().tolist()
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): to_json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [to_json_safe(v) for v in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [to_json_safe(v) for v in sorted(obj, key=str)]
+    return obj
+
+
+def _resolve_package_version(repo_root: Path | None = None) -> str | None:
+    """Read the project version string from ``pyproject.toml`` or installed package metadata.
+
+    Args:
+        repo_root: Optional repository root directory containing ``pyproject.toml``.
+
+    Returns:
+        Semantic version string if found, otherwise ``None``.
+    """
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    pyproject_path = root / "pyproject.toml"
+    if pyproject_path.is_file():
+        try:
+            with pyproject_path.open("rb") as fh:
+                data = tomllib.load(fh)
+            version = data.get("project", {}).get("version")
+            if isinstance(version, str) and version.strip():
+                return version.strip()
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+    try:
+        return importlib.metadata.version("noisy-star-image-classifier")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _collect_git_metadata(repo_root: Path | None = None) -> dict[str, object]:
+    """Safely query git commit SHA, branch name, and dirty working-tree status.
+
+    Args:
+        repo_root: Optional repository directory where git commands are executed.
+
+    Returns:
+        Dictionary with keys ``git_sha``, ``git_branch``, and ``git_dirty`` (values
+        default to ``None`` if git or repository metadata is unavailable).
+    """
+    cwd = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+
+    def _run_git(args: list[str]) -> str | None:
+        """Execute a short git subcommand and return stripped stdout or ``None``."""
+        try:
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return None
+
+    sha = _run_git(["rev-parse", "HEAD"])
+    branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+    status_out = _run_git(["status", "--porcelain"])
+    dirty = bool(status_out) if status_out is not None else None
+    return {
+        "git_sha": sha,
+        "git_branch": branch,
+        "git_dirty": dirty,
+    }
+
+
+def collect_run_metadata(
+    device: torch.device | str | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, object]:
+    """Capture UTC timestamp, code version, git state, and runtime hardware/software specs.
+
+    Args:
+        device: Optional active PyTorch compute device recorded for the run.
+        repo_root: Optional repository root directory used for ``pyproject.toml``
+            and git inspection.
+
+    Returns:
+        JSON-serializable provenance dictionary suitable for storing inside checkpoints,
+        summary JSON files, and append-only ``experiments.jsonl`` logs.
+    """
+    try:
+        import torchvision
+
+        torchvision_version: str | None = str(torchvision.__version__)
+    except ImportError:
+        torchvision_version = None
+
+    cuda_available = bool(torch.cuda.is_available())
+    resolved_device = str(device) if device is not None else ("cuda" if cuda_available else "cpu")
+
+    gpu_name: str | None = None
+    gpu_memory_gb: float | None = None
+    if cuda_available:
+        try:
+            dev_idx = (
+                device.index
+                if isinstance(device, torch.device) and device.type == "cuda" and device.index is not None
+                else torch.cuda.current_device()
+            )
+            props = torch.cuda.get_device_properties(dev_idx)
+            gpu_name = str(props.name)
+            gpu_memory_gb = round(float(props.total_memory) / float(1024**3), 2)
+        except Exception:
+            gpu_name = None
+            gpu_memory_gb = None
+
+    cudnn_ver = torch.backends.cudnn.version() if hasattr(torch.backends, "cudnn") else None
+    git_meta = _collect_git_metadata(repo_root=repo_root)
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "package_version": _resolve_package_version(repo_root=repo_root),
+        **git_meta,
+        "python_version": platform.python_version(),
+        "torch_version": str(torch.__version__),
+        "torchvision_version": torchvision_version,
+        "numpy_version": str(np.__version__),
+        "cuda_version": torch.version.cuda,
+        "cudnn_version": int(cudnn_ver) if cudnn_ver is not None else None,
+        "device": resolved_device,
+        "cuda_available": cuda_available,
+        "gpu_name": gpu_name,
+        "gpu_memory_gb": gpu_memory_gb,
+        "os": f"{platform.system()} {platform.release()}",
+        "cpu_count": os.cpu_count(),
+    }
+
+
+def format_folds_tag(folds: Sequence[int]) -> str:
+    """Format a sequence of CV fold indices into a compact filesystem-safe tag.
+
+    Single folds format as ``'fold1'``; contiguous ranges format as ``'folds0-4'``;
+    non-contiguous subsets format as ``'folds0_2_4'``.
+
+    Args:
+        folds: Non-empty sequence of integer fold indices.
+
+    Returns:
+        Compact fold identifier string for run directory names.
+
+    Raises:
+        ValueError: If ``folds`` is empty.
+    """
+    unique_folds = sorted({int(f) for f in folds})
+    if not unique_folds:
+        raise ValueError("format_folds_tag() requires at least one fold index.")
+    if len(unique_folds) == 1:
+        return f"fold{unique_folds[0]}"
+    if unique_folds == list(range(unique_folds[0], unique_folds[-1] + 1)):
+        return f"folds{unique_folds[0]}-{unique_folds[-1]}"
+    return "folds" + "_".join(str(f) for f in unique_folds)
+
+
+def append_experiment_log(
+    log_path: Path | str,
+    record: dict[str, object],
+) -> Path:
+    """Append a single timestamped JSON record to an append-only ``.jsonl`` ledger.
+
+    Ensures parent directories exist and guarantees a top-level UTC ISO-8601
+    ``'timestamp'`` key on every persisted line.
+
+    Args:
+        log_path: Target ``.jsonl`` file path (created if it does not exist).
+        record: Experiment dictionary to serialize as one JSON line.
+
+    Returns:
+        Resolved ``Path`` of the updated JSONL ledger file.
+    """
+    out_path = Path(log_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    entry = dict(record)
+    if not entry.get("timestamp"):
+        meta = entry.get("metadata")
+        if isinstance(meta, dict) and meta.get("timestamp"):
+            entry["timestamp"] = meta["timestamp"]
+        else:
+            entry["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    line = json.dumps(to_json_safe(entry), ensure_ascii=False)
+    with out_path.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+    return out_path
