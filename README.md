@@ -165,3 +165,9 @@ Pull requests to `develop` or `main` automatically run `.github/workflows/ci.yml
 uv run python -W error::UserWarning scripts/check_repo_quality.py
 uv run pytest -v
 ```
+
+---
+
+## Acknowledgments
+
+This project was developed in collaboration with Alessandro Barbacetto and Luigi Cirillo up to the original challenge submission deadline, with subsequent experiments and pipeline refinements carried out independently by the author. Because additional experiments were conducted after the deadline, quantitative results reported in `report.pdf` may differ from those of the official challenge submission; nevertheless, the underlying methodology and ideas reflect those conceived and implemented throughout the entire challenge period. Full credit is extended to Alessandro Barbacetto and Luigi Cirillo for their foundational contributions and the shared experimental ideas that guided this work.
